@@ -42,11 +42,19 @@ def make_title(msg, max_len=100):
 def format_post(text):
     """Текст поста для .md, строка в строку как в Telegram.
     Пустая строка в Telegram остаётся пустой строкой (граница абзацев), а одиночный перенос строки
-    сохраняется жёстким переносом Markdown: два пробела в конце строки (в обычном тексте не видны)."""
+    сохраняется жёстким переносом Markdown: два пробела в конце строки (в обычном тексте не видны).
+    Упоминания @username превращаются в кликабельные ссылки."""
     text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
     text = text.replace("\u2028", "\n").replace("\u2029", "\n\n")
     text = "\n".join(line.rstrip() for line in text.split("\n")).strip("\n")
-    text = sub(r"\n{3,}", "\n\n", text)  # несколько пустых строк подряд сводим к одной
+    text = sub(r"\n{3,}", "\n\n", text)
+
+    # @username → [@username](https://t.me/username)
+    text = sub(
+        r"(?<!\[)@([a-zA-Z][a-zA-Z0-9_]{3,})\b",
+        r"[@\1](https://t.me/\1)",
+        text,
+    )
 
     paragraphs = ["  \n".join(paragraph.split("\n")) for paragraph in text.split("\n\n")]
     spacer = "\n\n\u00a0\n\n" if BLANK_LINES == "visible" else "\n\n"

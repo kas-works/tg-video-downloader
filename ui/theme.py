@@ -38,7 +38,15 @@ PALETTES = {
 }
 
 # цвета аватарок, как в Telegram
-AVATAR_COLORS = ("#e17076", "#faa774", "#a695e7", "#7bc862", "#6ec9cb", "#65aadd", "#ee7aae")
+AVATAR_COLORS = (
+    "#e17076",
+    "#faa774",
+    "#a695e7",
+    "#7bc862",
+    "#6ec9cb",
+    "#65aadd",
+    "#ee7aae",
+)
 
 _QSS = Template("""
 QWidget { color: $text; font-family: "Segoe UI", "Inter", "Roboto", sans-serif; font-size: 14px; }
@@ -73,6 +81,10 @@ QPushButton[role="primary"]:disabled { background: $border; color: $muted; }
 QPushButton[role="flat"]:disabled { color: $muted; }
 QPushButton[role="danger"]:disabled { color: $muted; border: 1px solid $border; }
 
+QPushButton[role="date"] { text-align: left; padding: 10px 14px; background: $field; border: 1px solid $border; border-radius: 10px; }
+QPushButton[role="date"]:hover { background: $hover; border: 1px solid $accent; }
+QPushButton[role="date"]:disabled { color: $muted; }
+
 QProgressBar { background: $border; border: none; border-radius: 2px; min-height: 4px; max-height: 4px; }
 QProgressBar::chunk { background: $accent; border-radius: 2px; }
 QProgressBar[role="download"] { border-radius: 4px; min-height: 8px; max-height: 8px; }
@@ -84,6 +96,17 @@ QComboBox { background: $field; border: 1px solid $border; border-radius: 10px; 
 QComboBox:disabled { color: $muted; }
 QComboBox::drop-down { border: none; width: 24px; }
 QComboBox QAbstractItemView { background: $card; border: 1px solid $border; selection-background-color: $selected; selection-color: #ffffff; outline: none; }
+
+QCalendarWidget { background: $card; border: 1px solid $border; border-radius: 12px; }
+QCalendarWidget QWidget { background: $card; color: $text; }
+QCalendarWidget QToolButton { background: transparent; color: $text; border: none; border-radius: 8px; padding: 6px 10px; font-weight: 600; }
+QCalendarWidget QToolButton:hover { background: $hover; }
+QCalendarWidget QToolButton::menu-indicator { image: none; }
+QCalendarWidget QMenu { background: $card; color: $text; border: 1px solid $border; }
+QCalendarWidget QMenu::item:selected { background: $selected; color: #ffffff; }
+QCalendarWidget QSpinBox { background: $field; color: $text; border: 1px solid $border; border-radius: 6px; padding: 2px 6px; selection-background-color: $accent; }
+QCalendarWidget QAbstractItemView:enabled { background: $card; color: $text; selection-background-color: $accent; selection-color: #ffffff; outline: none; }
+QCalendarWidget QAbstractItemView:disabled { color: $muted; }
 
 QPlainTextEdit { background: $field; border: 1px solid $border; border-radius: 10px; padding: 8px; selection-background-color: $accent; font-family: "Cascadia Mono", "Consolas", monospace; font-size: 12px; }
 

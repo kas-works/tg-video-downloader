@@ -26,7 +26,7 @@ from ui.settings_dialog import SettingsDialog
 from ui.theme import apply_theme
 from ui.worker import TelegramWorker
 
-APP_TITLE = "Amir Video Saver"
+APP_TITLE = "Telegram Downloader, by KAS Amir"
 NAME_LIMIT = 30
 OWNER_MISMATCH = (
     "Этот профиль привязан к другому аккаунту Telegram, поэтому вход отклонён. "

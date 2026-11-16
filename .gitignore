@@ -1,14 +1,12 @@
-<<<<<<< HEAD
-# Byte-compiled / optimized / DLL files
-__pycache__/
-*.py[codz]
-*$py.class
-=======
 # Мои файлы
 /videos/*
 /posts/*
 
 /.continue
+/output
+/photo
+installer_script.iss
+license.txt
 session.session
 session.session-journal
 
@@ -22,7 +20,6 @@ make_tree.py
 *.py[codz]
 *$py.class
 *.pyc
->>>>>>> 45be7c1 (см. 08.11.2026 13:21 (main), вместе с 11:09)
 
 # C extensions
 *.so

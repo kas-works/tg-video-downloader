@@ -158,8 +158,24 @@ async def save_media(client, entity, opts, rep):
                 continue
             post_id = post.id if post else group[0].id
 
-            photos = [m for m in group if m.photo] if opts.photos else []
-            videos = [m for m in group if m.video] if opts.videos else []
+            # Посты с внешним видео (YouTube/VK/Rutube и т.п.) — сохраняем только текст
+            has_external_preview = any(
+                getattr(m, "web_preview", None) is not None
+                or (m.media and m.media.__class__.__name__ == "MessageMediaWebPage")
+                for m in group
+            )
+
+            if has_external_preview:
+                photos = []
+                videos = []
+            else:
+                # Обычные посты: приоритет у видео, чтобы один файл не попал в оба списка
+                videos = [m for m in group if m.video] if opts.videos else []
+                photos = [
+                    m for m in group
+                    if m.photo and not m.video
+                ] if opts.photos else []
+
             targets = (
                 build_targets(root, PHOTO_DIR, post_id, photos, ".jpg")
                 + build_targets(root, VIDEO_DIR, post_id, videos, ".mp4")

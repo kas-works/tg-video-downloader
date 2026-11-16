@@ -1,5 +1,6 @@
 from asyncio import to_thread
 
+from core.common import DateRange
 from core.media import save_media
 from core.navigator import build_navigator
 from core.posts import save_posts
@@ -34,7 +35,9 @@ async def download_channel(client, entity, opts, rep):
     if not opts.dry_run:
         rep.log("Строю навигатор...")
         try:
-            await to_thread(build_navigator, root, rep, opts.timezone)
+            # передаём период, если скачивали по датам
+            period = opts.limit if isinstance(opts.limit, DateRange) else None
+            await to_thread(build_navigator, root, rep, opts.timezone, period)
 
             # после успешного создания навигатора удаляем служебный 0_meta.json
             from os import remove

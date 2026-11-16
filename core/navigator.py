@@ -1,9 +1,13 @@
-from datetime import datetime
+from datetime import datetime, date
 from os import chmod, listdir, remove, stat
 from os.path import basename, dirname, exists, isdir, isfile, join, relpath, splitext
 from stat import S_IWRITE
 
 from openpyxl import Workbook, load_workbook
+from openpyxl.styles import PatternFill
+
+# --- Подсветка: чередуем цвета только по дням, в которых реально есть посты ---
+from datetime import date as date_cls
 
 from core.layout import (
     LEGACY_INDEX_NAMES, META_NAME, NAV_NAME, PHOTO_DIR, POSTS_DIR, TEXTS_DIR, VIDEO_DIR,
@@ -17,6 +21,10 @@ POSTS_HEADERS = ["id", "дата", "просмотры", "заголовок", "
 POSTS_WIDTHS = (10, 18, 12, 60, 8, 8, 8, 14, 14, 18, 18)
 FILES_HEADERS = ["id поста", "дата", "заголовок", "тип", "№", "файл", "размер, МБ"]
 FILES_WIDTHS = (10, 18, 60, 8, 6, 45, 12)
+
+# Цвета для подсветки периода (чередуются по дням)
+COLOR_A = "DAEEF3"
+COLOR_B = "FDE9D9"
 
 
 def number_key(name):
@@ -53,18 +61,18 @@ def read_legacy_index(path):
         wb = load_workbook(path, read_only=True)
         ws = wb.active
         for row in ws.iter_rows(min_row=2, max_col=7, values_only=True):
-            post_id, date, views, title = row[0], row[1], row[2], row[3]
+            post_id, date_val, views, title = row[0], row[1], row[2], row[3]
             length = row[6] if len(row) > 6 else None
             if post_id is None:
                 continue
-            if isinstance(date, datetime):
-                date = date.isoformat(timespec="minutes")
-            elif isinstance(date, str):
+            if isinstance(date_val, datetime):
+                date_val = date_val.isoformat(timespec="minutes")
+            elif isinstance(date_val, str):
                 try:
-                    date = datetime.strptime(date, "%Y-%m-%d %H:%M").isoformat(timespec="minutes")
+                    date_val = datetime.strptime(date_val, "%Y-%m-%d %H:%M").isoformat(timespec="minutes")
                 except ValueError:
-                    date = None
-            entries[str(int(post_id))] = {"date": date, "views": views, "title": title, "length": length}
+                    date_val = None
+            entries[str(int(post_id))] = {"date": date_val, "views": views, "title": title, "length": length}
         wb.close()
     except Exception:
         return {}
@@ -72,8 +80,7 @@ def read_legacy_index(path):
 
 
 def import_legacy(root, meta, rep):
-    """Переносит данные из старых индексов в meta (ничего не затирая). Даты там тоже в UTC.
-    Возвращает список найденных файлов."""
+    """Переносит данные из старых индексов в meta (ничего не затирая)."""
     found = []
     for name in LEGACY_INDEX_NAMES:
         path = join(root, name)
@@ -84,7 +91,7 @@ def import_legacy(root, meta, rep):
             record = meta.setdefault(key, {})
             for field, value in entry.items():
                 if value is not None:
-                    record.setdefault(field, value)  # существующие значения не трогаем
+                    record.setdefault(field, value)
     if found:
         rep.log(f"Данные из старого индекса перенесены в {META_NAME}.")
     return found
@@ -93,20 +100,39 @@ def import_legacy(root, meta, rep):
 def remove_legacy(paths, rep):
     for path in paths:
         try:
-            chmod(path, S_IWRITE)  # снимаем «только чтение»
+            chmod(path, S_IWRITE)
             remove(path)
             rep.log(f"Старый файл {basename(path)} удалён.")
         except OSError as error:
             rep.log(f"Не удалось удалить {basename(path)}: {error}")
 
 
-def to_row(entry, tz_name):
-    """(дата в местном времени, просмотры, заголовок, длина) для одного поста."""
+def to_row_from_utc(entry, tz_name):
+    """Дата пришла из meta (UTC) → переводим в локальное время."""
     try:
-        date = to_local(datetime.fromisoformat(entry.get("date")), tz_name)
+        raw = entry.get("date")
+        if raw is None:
+            return None, entry.get("views"), entry.get("title"), entry.get("length")
+        dt = datetime.fromisoformat(raw)
+        date_val = to_local(dt, tz_name)
     except (TypeError, ValueError):
-        date = None
-    return date, entry.get("views"), entry.get("title"), entry.get("length")
+        date_val = None
+    return date_val, entry.get("views"), entry.get("title"), entry.get("length")
+
+
+def to_row_already_local(entry):
+    """Дата уже из Excel (локальное время) → оставляем как есть."""
+    try:
+        raw = entry.get("date")
+        if raw is None:
+            return None, entry.get("views"), entry.get("title"), entry.get("length")
+        if isinstance(raw, datetime):
+            date_val = raw.replace(tzinfo=None)
+        else:
+            date_val = datetime.fromisoformat(raw)
+    except (TypeError, ValueError):
+        date_val = None
+    return date_val, entry.get("views"), entry.get("title"), entry.get("length")
 
 
 def add_media_link(cell, files):
@@ -120,25 +146,70 @@ def add_media_link(cell, files):
 
 
 def find_text(root, post_id):
-    """Файл с текстом поста: сначала «Текст постов», затем старое место в корне папки канала."""
+    """Файл с текстом поста."""
     for path in (join(root, TEXTS_DIR, f"{post_id}.md"), join(root, f"{post_id}.md")):
         if exists(path):
             return path
     return None
 
 
-def build_navigator(root, rep, tz_name):
-    """Строит единственную таблицу 0_navigator.xlsx. Возвращает (постов, файлов) или None."""
+def load_existing_posts(nav_path):
+    """Читает уже существующий навигатор → {post_id: {date, views, title, length}}."""
+    if not exists(nav_path):
+        return {}
+    try:
+        wb = load_workbook(nav_path, read_only=True, data_only=True)
+        ws = wb["Посты"] if "Посты" in wb.sheetnames else wb.active
+        result = {}
+        for row in ws.iter_rows(min_row=2, max_col=5, values_only=True):
+            post_id, date_val, views, title, length = row
+            if post_id is None:
+                continue
+            if isinstance(date_val, datetime):
+                date_str = date_val.isoformat(timespec="minutes")
+            elif isinstance(date_val, str):
+                date_str = date_val
+            else:
+                date_str = None
+            result[str(int(post_id))] = {
+                "date": date_str,
+                "views": views,
+                "title": title,
+                "length": length,
+            }
+        wb.close()
+        return result
+    except Exception:
+        return {}
+
+
+def build_navigator(root, rep, tz_name, period=None):
+    """
+    Строит / обновляет 0_navigator.xlsx.
+    period: DateRange | None — если передан, строки этого периода подсвечиваются.
+    """
     if load_tz(tz_name) is None:
         rep.log(f"Часовой пояс {tz_name} не найден (установите пакет tzdata). "
                 "Использую часовой пояс компьютера.")
 
     meta_path = join(root, META_NAME)
+    nav_path = join(root, NAV_NAME)
+
+    # Новые данные (UTC)
     meta = load_meta(meta_path)
+
+    # Старые данные из уже существующего навигатора (уже локальное время)
+    existing = load_existing_posts(nav_path)
+    for key, entry in existing.items():
+        entry["_from_excel"] = True
+        record = meta.setdefault(key, {})
+        for field, value in entry.items():
+            if field != "_from_excel" and value is not None:
+                record.setdefault(field, value)
 
     legacy = import_legacy(root, meta, rep)
     if legacy:
-        save_meta(meta_path, meta)  # данные старого индекса теперь хранятся в 0_meta.json
+        save_meta(meta_path, meta)
 
     photos = scan_media(root, PHOTO_DIR)
     videos = scan_media(root, VIDEO_DIR)
@@ -148,6 +219,35 @@ def build_navigator(root, rep, tz_name):
         rep.log("Навигатор: постов не найдено.")
         return None
 
+    # --- Подсветка: чередуем цвета только по дням, в которых реально есть посты ---
+    days_with_posts = []
+    seen_days = set()
+
+    for pid in post_ids:
+        entry = meta.get(str(pid), {})
+        if entry.get("_from_excel"):
+            d_val, _, _, _ = to_row_already_local(entry)
+        else:
+            d_val, _, _, _ = to_row_from_utc(entry, tz_name)
+
+        if d_val is None:
+            continue
+
+        day = d_val.date() if isinstance(d_val, datetime) else d_val
+        if day not in seen_days:
+            seen_days.add(day)
+            days_with_posts.append(day)
+
+    days_with_posts.sort()
+
+    fill_a = PatternFill(start_color=COLOR_A, end_color=COLOR_A, fill_type="solid")
+    fill_b = PatternFill(start_color=COLOR_B, end_color=COLOR_B, fill_type="solid")
+
+    day_colors = {}
+    for i, day in enumerate(days_with_posts):
+        day_colors[day] = fill_a if i % 2 == 0 else fill_b
+
+    # --- Запись строк ---
     wb = Workbook()
     posts_ws = wb.active
     posts_ws.title = "Посты"
@@ -158,14 +258,29 @@ def build_navigator(root, rep, tz_name):
 
     total_files = 0
     for post_id in post_ids:
-        date, views, title, length = to_row(meta.get(str(post_id), {}), tz_name)
+        entry = meta.get(str(post_id), {})
+
+        if entry.get("_from_excel"):
+            date_val, views, title, length = to_row_already_local(entry)
+        else:
+            date_val, views, title, length = to_row_from_utc(entry, tz_name)
+
         post_photos = photos.get(post_id, [])
         post_videos = videos.get(post_id, [])
 
-        posts_ws.append([post_id, date, views, title, length, len(post_photos), len(post_videos)])
+        posts_ws.append([post_id, date_val, views, title, length,
+                         len(post_photos), len(post_videos)])
         row = posts_ws.max_row
-        if date:
+        if date_val:
             posts_ws.cell(row, 2).number_format = DATE_FORMAT
+
+        # Подсветка по дням
+        if date_val:
+            day = date_val.date() if isinstance(date_val, datetime) else date_val
+            fill = day_colors.get(day)
+            if fill:
+                for col in range(1, 12):
+                    posts_ws.cell(row, col).fill = fill
 
         post_dir = join(root, POSTS_DIR, str(post_id))
         if isdir(post_dir):
@@ -181,11 +296,19 @@ def build_navigator(root, rep, tz_name):
         for kind, items in (("фото", post_photos), ("видео", post_videos)):
             for number, path in enumerate(items, start=1):
                 size_mb = round(stat(path).st_size / 1024 ** 2, 2)
-                files_ws.append([post_id, date, title, kind, number, None, size_mb])
+                files_ws.append([post_id, date_val, title, kind, number, None, size_mb])
                 file_row = files_ws.max_row
-                if date:
+                if date_val:
                     files_ws.cell(file_row, 2).number_format = DATE_FORMAT
                 set_link(files_ws.cell(file_row, 6), path, relpath(path, root))
+
+                if date_val:
+                    day = date_val.date() if isinstance(date_val, datetime) else date_val
+                    fill = day_colors.get(day)
+                    if fill:
+                        for col in range(1, 8):
+                            files_ws.cell(file_row, col).fill = fill
+
                 total_files += 1
 
     for column, width in zip("ABCDEFGHIJK", POSTS_WIDTHS):
@@ -197,9 +320,9 @@ def build_navigator(root, rep, tz_name):
         sheet.freeze_panes = "A2"
         sheet.auto_filter.ref = f"A1:{last_column}{sheet.max_row}"
 
-    save_protected(wb, join(root, NAV_NAME))
+    save_protected(wb, nav_path)
     rep.log(f"Навигатор: постов {len(post_ids)}, медиафайлов {total_files}, "
             f"время в поясе {tz_name} -> {NAV_NAME}")
 
-    remove_legacy(legacy, rep)  # старый индекс удаляем только после успешного сохранения навигатора
+    remove_legacy(legacy, rep)
     return len(post_ids), total_files

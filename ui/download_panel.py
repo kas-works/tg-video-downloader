@@ -1,26 +1,40 @@
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from os.path import exists, join, normpath
 
 from PySide6.QtCore import Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QPlainTextEdit,
-    QProgressBar, QPushButton, QSizePolicy, QVBoxLayout,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
 )
 
-from core.common import Options
+from core.common import DateRange, Options
 from core.layout import NAV_NAME
+from core.tz import DEFAULT_TZ
 from core.utils import safe_name
 from ui.checkbox import CheckBox
+from ui.date_field import DateButton
 
+RANGE = "range"  # пункт списка «Период по датам»
 LIMITS = (
     ("Все посты", None),
     ("Последние 5", 5),
     ("Последние 20", 20),
     ("Последние 100", 100),
     ("Последние 500", 500),
+    ("Период по датам", RANGE),
 )
 LABEL_WIDTH = 130
+DEFAULT_PERIOD_DAYS = 7  # по умолчанию в календаре стоят последние 7 дней
 
 
 class ElidedLabel(QLabel):
@@ -41,12 +55,14 @@ class ElidedLabel(QLabel):
         self._elide()
 
     def _elide(self):
-        text = self.fontMetrics().elidedText(self._full, Qt.TextElideMode.ElideMiddle, max(0, self.width()))
+        text = self.fontMetrics().elidedText(
+            self._full, Qt.TextElideMode.ElideMiddle, max(0, self.width())
+        )
         self.setText(text)
 
 
 class DownloadPanel(QFrame):
-    start_requested = Signal(object)   # Options
+    start_requested = Signal(object)  # Options
     stop_requested = Signal()
     folder_changed = Signal(str)
 
@@ -55,7 +71,7 @@ class DownloadPanel(QFrame):
         self.setObjectName("card")
         self._info = None
         self._out_dir = ""
-        self._timezone = ""
+        self._timezone = DEFAULT_TZ
         self._running = False
         self._stopping = False
 
@@ -89,10 +105,48 @@ class DownloadPanel(QFrame):
         for text, value in LIMITS:
             self.limit.addItem(text, value)
         self.limit.setMinimumWidth(220)
+        self.limit.currentIndexChanged.connect(self._on_limit_changed)
         limit_row.addWidget(limit_label)
         limit_row.addWidget(self.limit)
         limit_row.addStretch(1)
         layout.addLayout(limit_row)
+
+        # период по датам: виден, только когда выбран пункт «Период по датам»
+        self.range_box = QWidget()
+        range_layout = QVBoxLayout(self.range_box)
+        range_layout.setContentsMargins(0, 0, 0, 0)
+        range_layout.setSpacing(8)
+
+        dates_row = QHBoxLayout()
+        dates_row.setSpacing(12)
+        range_label = QLabel("Период")
+        range_label.setFixedWidth(LABEL_WIDTH - 2)
+        self.date_from = DateButton()
+        self.date_to = DateButton()
+        today = date.today()
+        self.date_from.set_value(today - timedelta(days=DEFAULT_PERIOD_DAYS - 1))
+        self.date_to.set_value(today)
+        self.date_from.changed.connect(self._from_changed)
+        self.date_to.changed.connect(self._to_changed)
+
+        from_caption = QLabel("с")
+        from_caption.setProperty("role", "muted")
+        to_caption = QLabel("по")
+        to_caption.setProperty("role", "muted")
+        dates_row.addWidget(range_label)
+        dates_row.addWidget(from_caption)
+        dates_row.addWidget(self.date_from)
+        dates_row.addWidget(to_caption)
+        dates_row.addWidget(self.date_to)
+        dates_row.addStretch(1)
+        range_layout.addLayout(dates_row)
+
+        self.range_hint = ElidedLabel()
+        self.range_hint.setProperty("role", "muted")
+        range_layout.addWidget(self.range_hint)
+
+        self.range_box.hide()
+        layout.addWidget(self.range_box)
 
         # папка
         folder_row = QHBoxLayout()
@@ -148,7 +202,9 @@ class DownloadPanel(QFrame):
         self.bar.setValue(0)
         self.percent = QLabel("0%")
         self.percent.setFixedWidth(48)
-        self.percent.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.percent.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
         bar_row.addWidget(self.bar, 1)
         bar_row.addWidget(self.percent)
         layout.addLayout(bar_row)
@@ -177,6 +233,7 @@ class DownloadPanel(QFrame):
         layout.addWidget(self.log)
 
         self.status.set_full_text("Выберите канал и нажмите «Начать».")
+        self._update_range_hint()
         self._update_buttons()
 
     # ---------- канал и папка ----------
@@ -184,8 +241,9 @@ class DownloadPanel(QFrame):
     def set_channel(self, info, out_dir, timezone):
         self._info = info
         self._out_dir = out_dir
-        self._timezone = timezone
+        self._timezone = timezone or DEFAULT_TZ
         self._show_folder()
+        self._update_range_hint()
         self.log.clear()
         self.bar.setRange(0, 1)
         self.bar.setValue(0)
@@ -197,6 +255,8 @@ class DownloadPanel(QFrame):
     def refresh(self):
         for box in (self.texts, self.photos, self.videos):
             box.update()
+        for button in (self.date_from, self.date_to):
+            button.refresh()
 
     def _channel_dir(self):
         return join(self._out_dir, safe_name(self._info.name)) if self._info else ""
@@ -204,7 +264,9 @@ class DownloadPanel(QFrame):
     def _show_folder(self):
         self.folder.set_full_text(self._out_dir)
         if self._info:
-            self.folder_hint.set_full_text(f"Канал сохранится в подпапку «{safe_name(self._info.name)}».")
+            self.folder_hint.set_full_text(
+                f"Канал сохранится в подпапку «{safe_name(self._info.name)}»."
+            )
 
     def _choose_folder(self):
         start = self._out_dir if exists(self._out_dir) else ""
@@ -234,14 +296,45 @@ class DownloadPanel(QFrame):
         self.log.setVisible(show)
         self.log_toggle.setText("Скрыть журнал" if show else "Показать журнал")
 
+    # ---------- период по датам ----------
+
+    def _on_limit_changed(self, index):
+        self.range_box.setVisible(self.limit.currentData() == RANGE)
+        self._update_range_hint()
+
+    def _from_changed(self, value):
+        if self.date_to.value() < value:  # начало не может быть позже конца
+            self.date_to.set_value(value)
+        self._update_range_hint()
+
+    def _to_changed(self, value):
+        if self.date_from.value() > value:  # конец не может быть раньше начала
+            self.date_from.set_value(value)
+        self._update_range_hint()
+
+    def _update_range_hint(self):
+        start, end = self.date_from.value(), self.date_to.value()
+        self.range_hint.set_full_text(
+            f"С {start:%d.%m.%Y} 00:00 по {end:%d.%m.%Y} 23:59 включительно · время {self._timezone}"
+        )
+
     # ---------- запуск и остановка ----------
 
     def _begin(self, dry_run):
         if not self._info or self._running:
             return
+
+        limit = self.limit.currentData()
+        if limit == RANGE:
+            limit = DateRange(
+                self.date_from.value(), self.date_to.value(), self._timezone
+            )
+
         self._running = True
         self._stopping = False
         self.log.clear()
+        if isinstance(limit, DateRange):
+            self.add_log(f"Период: {limit.label()}")
         self.bar.setRange(0, 1)
         self.bar.setValue(0)
         self.percent.setText("0%")
@@ -249,15 +342,17 @@ class DownloadPanel(QFrame):
         self.status.set_full_text("Подготовка…")
         self._update_buttons()
 
-        self.start_requested.emit(Options(
-            out_dir=self._out_dir,
-            texts=self.texts.isChecked(),
-            photos=self.photos.isChecked(),
-            videos=self.videos.isChecked(),
-            limit=self.limit.currentData(),
-            dry_run=dry_run,
-            timezone=self._timezone,
-        ))
+        self.start_requested.emit(
+            Options(
+                out_dir=self._out_dir,
+                texts=self.texts.isChecked(),
+                photos=self.photos.isChecked(),
+                videos=self.videos.isChecked(),
+                limit=limit,
+                dry_run=dry_run,
+                timezone=self._timezone,
+            )
+        )
 
     def _stop(self):
         if self._running and not self._stopping:
@@ -267,12 +362,22 @@ class DownloadPanel(QFrame):
             self.stop_requested.emit()
 
     def _update_buttons(self, *args):
-        chosen = self.texts.isChecked() or self.photos.isChecked() or self.videos.isChecked()
+        chosen = (
+            self.texts.isChecked() or self.photos.isChecked() or self.videos.isChecked()
+        )
         ready = self._info is not None and not self._running
         self.start.setEnabled(ready and chosen)
         self.estimate.setEnabled(ready and chosen)
         self.stop.setEnabled(self._running and not self._stopping)
-        for widget in (self.texts, self.photos, self.videos, self.limit, self.choose):
+        for widget in (
+            self.texts,
+            self.photos,
+            self.videos,
+            self.limit,
+            self.choose,
+            self.date_from,
+            self.date_to,
+        ):
             widget.setEnabled(not self._running)
         has_navigator = bool(self._info) and exists(join(self._channel_dir(), NAV_NAME))
         self.navigator.setEnabled(has_navigator)
@@ -318,14 +423,20 @@ class DownloadPanel(QFrame):
         texts = result.get("texts") if result else None
         parts = []
         if media is not None:
-            gigabytes = media["bytes"] / 1024 ** 3
+            gigabytes = media["bytes"] / 1024**3
             if dry_run:
-                parts.append(f"к скачиванию {media['files']} файлов (~{gigabytes:.2f} ГБ), "
-                             f"уже есть {media['skipped']}")
+                parts.append(
+                    f"к скачиванию {media['files']} файлов (~{gigabytes:.2f} ГБ), "
+                    f"уже есть {media['skipped']}"
+                )
             else:
-                parts.append(f"скачано файлов {media['files']} ({gigabytes:.2f} ГБ), "
-                             f"уже было {media['skipped']}, ошибок {media['failed']}")
+                parts.append(
+                    f"скачано файлов {media['files']} ({gigabytes:.2f} ГБ), "
+                    f"уже было {media['skipped']}, ошибок {media['failed']}"
+                )
         if texts is not None:
-            parts.append(f"постов с текстом {texts}" if dry_run else f"текстов сохранено {texts}")
+            parts.append(
+                f"постов с текстом {texts}" if dry_run else f"текстов сохранено {texts}"
+            )
         prefix = "Оценка" if dry_run else "Готово"
         return f"{prefix}: " + " · ".join(parts) if parts else f"{prefix}."
