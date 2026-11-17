@@ -1,0 +1,14 @@
+[
+  {
+    "label": "Run app.py in external terminal",
+    "command": "cmd",
+    "args": [
+      "/c",
+      "start",
+      "cmd",
+      "/k",
+      ".\\.venv\\Scripts\\python.exe",
+      "app.py",
+    ],
+  },
+]

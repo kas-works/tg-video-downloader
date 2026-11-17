@@ -169,12 +169,8 @@ async def save_media(client, entity, opts, rep):
                 photos = []
                 videos = []
             else:
-                # Обычные посты: приоритет у видео, чтобы один файл не попал в оба списка
                 videos = [m for m in group if m.video] if opts.videos else []
-                photos = [
-                    m for m in group
-                    if m.photo and not m.video
-                ] if opts.photos else []
+                photos = [m for m in group if m.photo and not m.video] if opts.photos else []
 
             targets = (
                 build_targets(root, PHOTO_DIR, post_id, photos, ".jpg")
