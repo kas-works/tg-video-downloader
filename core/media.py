@@ -1,3 +1,7 @@
+import re
+from pathlib import Path
+
+from yt_dlp import YoutubeDL
 from asyncio import sleep, to_thread
 from json import dump
 from os import makedirs, remove, symlink
@@ -121,6 +125,66 @@ async def download_file(msg, target, rep, on_percent):
         remove(tmp)  # неполный файл не оставляем
     return False
 
+YOUTUBE_RE = re.compile(
+    r"(https?://)?(www\.)?(youtube\.com/watch\?v=|youtu\.be/|youtube\.com/shorts/)[\w\-]+",
+    re.IGNORECASE,
+)
+VK_RE = re.compile(
+    r"(https?://)?(www\.)?vk\.com/(video|clip)[\w\-\?\=&]+",
+    re.IGNORECASE,
+)
+
+
+def find_external_video_url(text: str) -> str | None:
+    """Ищет первую ссылку на YouTube или VK в тексте."""
+    if not text:
+        return None
+    for pattern in (YOUTUBE_RE, VK_RE):
+        match = pattern.search(text)
+        if match:
+            url = match.group(0)
+            if not url.startswith("http"):
+                url = "https://" + url
+            return url
+    return None
+
+
+def download_external_video(url: str, target_path: str, rep) -> bool:
+    """
+    Скачивает видео с YouTube/VK через yt-dlp.
+    Возвращает True при успехе.
+    """
+    # Убираем расширение, yt-dlp сам добавит правильное
+    outtmpl = str(Path(target_path).with_suffix("")) + ".%(ext)s"
+
+    ydl_opts = {
+        "outtmpl": outtmpl,
+        "format": "bv*+ba/b",
+        "merge_output_format": "mp4",
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "retries": 5,
+        "fragment_retries": 5,
+        "noplaylist": True,
+        # Эти параметры помогают против 403
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["android", "web"],
+            }
+        },
+        "http_headers": {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        },
+    }
+
+    try:
+        with YoutubeDL(ydl_opts) as ydl:
+            ydl.download([url])
+        return True
+    except Exception as error:
+        rep.log(f"Не удалось скачать внешнее видео {url}: {error}")
+        return False
 
 async def save_media(client, entity, opts, rep):
     """Фото и видео в 0_фото / 0_видео, папки постов с ярлыками, данные постов в 0_meta.json."""
@@ -158,19 +222,51 @@ async def save_media(client, entity, opts, rep):
                 continue
             post_id = post.id if post else group[0].id
 
-            # Посты с внешним видео (YouTube/VK/Rutube и т.п.) — сохраняем только текст
-            has_external_preview = any(
-                getattr(m, "web_preview", None) is not None
-                or (m.media and m.media.__class__.__name__ == "MessageMediaWebPage")
-                for m in group
-            )
+            # Ищем внешнюю ссылку на видео (YouTube / VK)
+            external_url = None
+            if post and post.text:
+                external_url = find_external_video_url(post.text)
 
-            if has_external_preview:
+            # Также проверяем webpage-превью
+            if not external_url:
+                for m in group:
+                    webpage = getattr(m, "web_preview", None) or getattr(getattr(m, "media", None), "webpage", None)
+                    if webpage and getattr(webpage, "url", None):
+                        external_url = find_external_video_url(webpage.url)
+                        if external_url:
+                            break
+
+            if external_url and opts.videos:
+                # Есть внешнее видео — качаем его через yt-dlp, обычные медиа пропускаем
                 photos = []
                 videos = []
+                external_video = True
             else:
+                external_video = False
                 videos = [m for m in group if m.video] if opts.videos else []
-                photos = [m for m in group if m.photo and not m.video] if opts.photos else []
+                photos = [m for m in group if m.photo and not m.video] if opts.photos else []# Ищем внешнюю ссылку на видео (YouTube / VK)
+                external_url = None
+                if post and post.text:
+                    external_url = find_external_video_url(post.text)
+
+                # Также проверяем webpage-превью
+                if not external_url:
+                    for m in group:
+                        webpage = getattr(m, "web_preview", None) or getattr(getattr(m, "media", None), "webpage", None)
+                        if webpage and getattr(webpage, "url", None):
+                            external_url = find_external_video_url(webpage.url)
+                            if external_url:
+                                break
+
+                if external_url and opts.videos:
+                    # Есть внешнее видео — качаем его через yt-dlp, обычные медиа пропускаем
+                    photos = []
+                    videos = []
+                    external_video = True
+                else:
+                    external_video = False
+                    videos = [m for m in group if m.video] if opts.videos else []
+                    photos = [m for m in group if m.photo and not m.video] if opts.photos else []
 
             targets = (
                 build_targets(root, PHOTO_DIR, post_id, photos, ".jpg")
@@ -186,6 +282,34 @@ async def save_media(client, entity, opts, rep):
                     "views": source.views or 0,
                     "title": make_title(post) if post else "",
                 })
+
+            # Скачивание внешнего видео (YouTube / VK)
+            if external_video and external_url and not opts.dry_run:
+                video_path = join(root, VIDEO_DIR, f"{post_id}.mp4")
+                if exists(video_path):
+                    stats["skipped"] += 1
+                else:
+                    rep.log(f"Скачиваю внешнее видео: {external_url}")
+                    ok = await to_thread(download_external_video, external_url, video_path, rep)
+                    if ok:
+                        stats["files"] += 1
+                        stats["posts"] += 1
+                        # Обновляем meta
+                        source = post or group[0]
+                        meta.setdefault(str(post_id), {}).update({
+                            "date": source.date.replace(tzinfo=None).isoformat(timespec="minutes"),
+                            "views": source.views or 0,
+                            "title": make_title(post) if post else "",
+                        })
+                        # Добавляем в ярлыки
+                        if exists(video_path):
+                            post_dir = join(root, POSTS_DIR, str(post_id))
+                            makedirs(post_dir, exist_ok=True)
+                            link = link_path(post_dir, video_path)
+                            if not exists(link):
+                                pending_links.append((abspath(link), abspath(video_path)))
+                    else:
+                        stats["failed"] += 1
 
             for msg, path in targets:
                 if exists(path):  # уже скачано раньше
