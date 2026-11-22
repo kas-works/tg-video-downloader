@@ -69,6 +69,12 @@ class Options:
     only_with_text: bool = False  # True: медиа только у постов с текстом
     dry_run: bool = False  # True: только посчитать, ничего не писать на диск
     timezone: str = DEFAULT_TZ  # в каком часовом поясе показывать даты в навигаторе
+    # Служебное: заполняется ядром во время запуска, очищается в pipeline.download_channel.
+    # touched - посты, попавшие в выборку запуска; fresh - те, для которых скачалось что-то новое.
+    touched: set[int] = field(
+        default_factory=set, init=False, repr=False, compare=False
+    )
+    fresh: set[int] = field(default_factory=set, init=False, repr=False, compare=False)
 
 
 class Reporter:

@@ -1,0 +1,47 @@
+// .zed/settings.json (Настройки проекта)
+{
+	// 🗂️ Исключение файлов из проводника и поиска
+	// "file_scan_exclusions": ["**/__pycache__", "**/.venv"],
+
+	// 🐍 Настройки для Python
+	"languages": {
+		"Python": {
+			"language_servers": ["basedpyright", "ruff"],
+			"format_on_save": "on",
+			"formatter": {
+				"language_server": {
+					"name": "ruff",
+				},
+			},
+		},
+	},
+
+	// ⚙️ Настройки языкового сервера basedpyright
+	"lsp": {
+		"basedpyright": {
+			"settings": {
+				"python": {
+					"analysis": {
+						"typeCheckingMode": "basic",
+						"diagnosticMode": "workspace",
+						"autoSearchPaths": true,
+						"autoImportCompletions": true,
+						"completeFunctionParens": true,
+						"importFormat": "absolute",
+						"enablePytestSupport": true,
+						"indexing": true,
+						"packageIndexDepths": [
+							{ "name": "telethon", "depth": 3, "includeAllSymbols": true },
+							{ "name": "openpyxl", "depth": 3, "includeAllSymbols": true },
+							{ "name": "PySide6", "depth": 3, "includeAllSymbols": true },
+						],
+						"inlayHints": {
+							"variableTypes": true,
+							"functionReturnTypes": true,
+						},
+					},
+				},
+			},
+		},
+	},
+}

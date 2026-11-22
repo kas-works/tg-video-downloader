@@ -2,7 +2,7 @@ from asyncio import new_event_loop, run_coroutine_threadsafe, set_event_loop
 from contextlib import suppress
 from threading import Thread
 from time import monotonic
-from traceback import print_exc
+from traceback import print_exc, print_exception  # ← ИЗМЕНЕНО: добавлен print_exception
 
 from PySide6.QtCore import QObject, Signal
 
@@ -87,6 +87,8 @@ class TelegramWorker(QObject):
             return
         error = future.exception()
         if error and not isinstance(error, Cancelled):
+            # ← ДОБАВЛЕНО: вне except print_exc() пустой, нужен print_exception
+            print_exception(type(error), error, error.__traceback__)
             self.failed.emit(describe(error))
 
     async def _close_client(self):
@@ -244,6 +246,7 @@ class TelegramWorker(QObject):
         except Cancelled:
             self.download_finished.emit("cancelled", opts.dry_run, None)
         except Exception as error:
+            print_exc()  # ← ДОБАВЛЕНО: полный стек в консоль, GUI показывает только текст
             self.download_finished.emit("error", opts.dry_run, describe(error))
 
     # ---------- выход и закрытие ----------

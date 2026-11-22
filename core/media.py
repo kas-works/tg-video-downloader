@@ -1,17 +1,20 @@
+import os
 import re
-from pathlib import Path
-
-from yt_dlp import YoutubeDL
+import shutil
+import tempfile
 from asyncio import sleep, to_thread
 from json import dump
 from os import makedirs, remove, symlink
 from os import replace as replace_file
 from os.path import abspath, basename, dirname, exists, join, relpath
+from pathlib import Path
+from subprocess import CalledProcessError
 from subprocess import run as run_process
 from sys import platform
 from tempfile import TemporaryDirectory
 
 from telethon.errors import FloodWaitError
+from yt_dlp import YoutubeDL
 
 from core.common import Cancelled
 from core.layout import META_NAME, PHOTO_DIR, POSTS_DIR, TEXTS_DIR, VIDEO_DIR
@@ -73,18 +76,34 @@ def create_shortcuts(pairs):
         ps_path = join(tmp, "make_links.ps1")
         with open(json_path, "w", encoding="utf-8") as f:
             # ensure_ascii=True: кириллица пишется как \uXXXX, без проблем с кодировкой
-            dump([{"link": link, "target": target} for link, target in pairs], f, ensure_ascii=True)
+            dump(
+                [{"link": link, "target": target} for link, target in pairs],
+                f,
+                ensure_ascii=True,
+            )
         with open(ps_path, "w", encoding="utf-8") as f:
             f.write(PS_SCRIPT)
 
         result = run_process(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps_path, json_path],
+            [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                ps_path,
+                json_path,
+            ],
             capture_output=True,
             text=True,
             errors="replace",
         )
 
-    return "" if result.returncode == 0 else (result.stderr.strip() or result.stdout.strip())
+    return (
+        ""
+        if result.returncode == 0
+        else (result.stderr.strip() or result.stdout.strip())
+    )
 
 
 async def wait_seconds(seconds, rep):
@@ -125,6 +144,7 @@ async def download_file(msg, target, rep, on_percent):
         remove(tmp)  # неполный файл не оставляем
     return False
 
+
 YOUTUBE_RE = re.compile(
     r"(https?://)?(www\.)?(youtube\.com/watch\?v=|youtu\.be/|youtube\.com/shorts/)[\w\-]+",
     re.IGNORECASE,
@@ -151,40 +171,71 @@ def find_external_video_url(text: str) -> str | None:
 
 def download_external_video(url: str, target_path: str, rep) -> bool:
     """
-    Скачивает видео с YouTube/VK через yt-dlp.
-    Возвращает True при успехе.
+    Скачивает видео с YouTube/VK в хорошем качестве (до 1080p).
     """
-    # Убираем расширение, yt-dlp сам добавит правильное
-    outtmpl = str(Path(target_path).with_suffix("")) + ".%(ext)s"
 
-    ydl_opts = {
-        "outtmpl": outtmpl,
-        "format": "bv*+ba/b",
-        "merge_output_format": "mp4",
-        "quiet": True,
-        "no_warnings": True,
-        "noprogress": True,
-        "retries": 5,
-        "fragment_retries": 5,
-        "noplaylist": True,
-        # Эти параметры помогают против 403
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["android", "web"],
-            }
-        },
-        "http_headers": {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        },
-    }
+    target = Path(target_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
 
-    try:
-        with YoutubeDL(ydl_opts) as ydl:
-            ydl.download([url])
-        return True
-    except Exception as error:
-        rep.log(f"Не удалось скачать внешнее видео {url}: {error}")
-        return False
+    with tempfile.TemporaryDirectory() as tmpdir:
+        outtmpl = str(Path(tmpdir) / "video.%(ext)s")
+
+        ydl_opts = {
+            "outtmpl": outtmpl,
+            "format": "bv*[height<=1080]+ba/b[height<=1080]",
+            "merge_output_format": "mp4",
+            "quiet": True,
+            "no_warnings": False,  # временно, чтобы видеть предупреждения
+            "noprogress": True,
+            "retries": 10,
+            "fragment_retries": 10,
+            "noplaylist": True,
+            "remote_components": ["ejs:github"],  # критически важно
+            "extractor_args": {
+                "youtube": {
+                    "player_client": ["android", "web", "tv"],
+                }
+            },
+        }
+
+        try:
+            with YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+
+            if not info:
+                rep.log("yt-dlp не вернул информацию о видео")
+                return False
+
+            # Ищем скачанный файл
+            downloaded = None
+            for name in os.listdir(tmpdir):
+                path = Path(tmpdir) / name
+                if path.is_file() and path.suffix.lower() in {
+                    ".mp4",
+                    ".mkv",
+                    ".webm",
+                    ".mov",
+                }:
+                    downloaded = path
+                    break
+
+            if not downloaded:
+                rep.log("Файл после скачивания не найден")
+                return False
+
+            height = info.get("height")
+            format_id = info.get("format_id") or info.get("format")
+            tbr = info.get("tbr")
+            rep.log(f"Скачано: {format_id} | {height}p | ~{tbr}k")
+
+            final_path = target.with_suffix(".mp4")
+            shutil.move(str(downloaded), str(final_path))
+            return True
+
+        except Exception as error:
+            rep.log(f"Ошибка yt-dlp: {error}")
+            return False
+
 
 async def save_media(client, entity, opts, rep):
     """Фото и видео в 0_фото / 0_видео, папки постов с ярлыками, данные постов в 0_meta.json."""
@@ -197,12 +248,19 @@ async def save_media(client, entity, opts, rep):
     meta = load_meta(meta_path)
     total, unit = await scan_size(client, entity, opts.limit)
 
-    stats = {"posts": 0, "files": 0, "skipped": 0, "failed": 0, "bytes": 0, "scanned": 0}
+    stats = {
+        "posts": 0,
+        "files": 0,
+        "skipped": 0,
+        "failed": 0,
+        "bytes": 0,
+        "scanned": 0,
+    }
     pending_links = []
     cancelled = False
 
     def report(extra=""):
-        gigabytes = stats["bytes"] / 1024 ** 3
+        gigabytes = stats["bytes"] / 1024**3
         text = f"{unit} {stats['scanned']}/{total} · файлов {stats['files']} · {gigabytes:.2f} ГБ"
         rep.progress(stats["scanned"], total, f"{text} · {extra}" if extra else text)
 
@@ -212,7 +270,9 @@ async def save_media(client, entity, opts, rep):
             stats["scanned"] += step(group, opts.limit)
             group.sort(key=lambda m: m.id)
 
-            if any(is_skipped(m) for m in group):  # сообщения про авторские права игнорируем
+            if any(
+                is_skipped(m) for m in group
+            ):  # сообщения про авторские права игнорируем
                 report()
                 continue
 
@@ -221,6 +281,7 @@ async def save_media(client, entity, opts, rep):
                 report()
                 continue
             post_id = post.id if post else group[0].id
+            opts.touched.add(post_id)  # ← ДОБАВЛЕНО: пост попал в выборку запуска
 
             # Ищем внешнюю ссылку на видео (YouTube / VK)
             external_url = None
@@ -230,7 +291,9 @@ async def save_media(client, entity, opts, rep):
             # Также проверяем webpage-превью
             if not external_url:
                 for m in group:
-                    webpage = getattr(m, "web_preview", None) or getattr(getattr(m, "media", None), "webpage", None)
+                    webpage = getattr(m, "web_preview", None) or getattr(
+                        getattr(m, "media", None), "webpage", None
+                    )
                     if webpage and getattr(webpage, "url", None):
                         external_url = find_external_video_url(webpage.url)
                         if external_url:
@@ -244,44 +307,27 @@ async def save_media(client, entity, opts, rep):
             else:
                 external_video = False
                 videos = [m for m in group if m.video] if opts.videos else []
-                photos = [m for m in group if m.photo and not m.video] if opts.photos else []# Ищем внешнюю ссылку на видео (YouTube / VK)
-                external_url = None
-                if post and post.text:
-                    external_url = find_external_video_url(post.text)
+                photos = (
+                    [m for m in group if m.photo and not m.video] if opts.photos else []
+                )
 
-                # Также проверяем webpage-превью
-                if not external_url:
-                    for m in group:
-                        webpage = getattr(m, "web_preview", None) or getattr(getattr(m, "media", None), "webpage", None)
-                        if webpage and getattr(webpage, "url", None):
-                            external_url = find_external_video_url(webpage.url)
-                            if external_url:
-                                break
-
-                if external_url and opts.videos:
-                    # Есть внешнее видео — качаем его через yt-dlp, обычные медиа пропускаем
-                    photos = []
-                    videos = []
-                    external_video = True
-                else:
-                    external_video = False
-                    videos = [m for m in group if m.video] if opts.videos else []
-                    photos = [m for m in group if m.photo and not m.video] if opts.photos else []
-
-            targets = (
-                build_targets(root, PHOTO_DIR, post_id, photos, ".jpg")
-                + build_targets(root, VIDEO_DIR, post_id, videos, ".mp4")
-            )
+            targets = build_targets(
+                root, PHOTO_DIR, post_id, photos, ".jpg"
+            ) + build_targets(root, VIDEO_DIR, post_id, videos, ".mp4")
 
             if targets:
                 stats["posts"] += 1
                 source = post or group[0]
                 # update, а не замена: поля, записанные при сохранении текстов (длина), остаются
-                meta.setdefault(str(post_id), {}).update({
-                    "date": source.date.replace(tzinfo=None).isoformat(timespec="minutes"),
-                    "views": source.views or 0,
-                    "title": make_title(post) if post else "",
-                })
+                meta.setdefault(str(post_id), {}).update(
+                    {
+                        "date": source.date.replace(tzinfo=None).isoformat(
+                            timespec="minutes"
+                        ),
+                        "views": source.views or 0,
+                        "title": make_title(post) if post else "",
+                    }
+                )
 
             # Скачивание внешнего видео (YouTube / VK)
             if external_video and external_url and not opts.dry_run:
@@ -290,24 +336,33 @@ async def save_media(client, entity, opts, rep):
                     stats["skipped"] += 1
                 else:
                     rep.log(f"Скачиваю внешнее видео: {external_url}")
-                    ok = await to_thread(download_external_video, external_url, video_path, rep)
+                    ok = await to_thread(
+                        download_external_video, external_url, video_path, rep
+                    )
                     if ok:
                         stats["files"] += 1
                         stats["posts"] += 1
+                        opts.fresh.add(post_id)  # ← ДОБАВЛЕНО
                         # Обновляем meta
                         source = post or group[0]
-                        meta.setdefault(str(post_id), {}).update({
-                            "date": source.date.replace(tzinfo=None).isoformat(timespec="minutes"),
-                            "views": source.views or 0,
-                            "title": make_title(post) if post else "",
-                        })
+                        meta.setdefault(str(post_id), {}).update(
+                            {
+                                "date": source.date.replace(tzinfo=None).isoformat(
+                                    timespec="minutes"
+                                ),
+                                "views": source.views or 0,
+                                "title": make_title(post) if post else "",
+                            }
+                        )
                         # Добавляем в ярлыки
                         if exists(video_path):
                             post_dir = join(root, POSTS_DIR, str(post_id))
                             makedirs(post_dir, exist_ok=True)
                             link = link_path(post_dir, video_path)
                             if not exists(link):
-                                pending_links.append((abspath(link), abspath(video_path)))
+                                pending_links.append(
+                                    (abspath(link), abspath(video_path))
+                                )
                     else:
                         stats["failed"] += 1
 
@@ -324,11 +379,15 @@ async def save_media(client, entity, opts, rep):
 
                 label = f"пост {post_id}: {relpath(path, root)}"
                 ok = await download_file(
-                    msg, path, rep, lambda percent, label=label: report(f"{label} {percent}%")
+                    msg,
+                    path,
+                    rep,
+                    lambda percent, label=label: report(f"{label} {percent}%"),
                 )
                 if ok:
                     stats["files"] += 1
                     stats["bytes"] += size
+                    opts.fresh.add(post_id)  # ← ДОБАВЛЕНО
                 else:
                     stats["failed"] += 1
 
@@ -352,7 +411,9 @@ async def save_media(client, entity, opts, rep):
         cancelled = True
     finally:
         if not opts.dry_run:
-            save_meta(meta_path, meta)  # данные постов сохраняем всегда, даже при остановке
+            save_meta(
+                meta_path, meta
+            )  # данные постов сохраняем всегда, даже при остановке
 
     if pending_links and not opts.dry_run:
         rep.log(f"Создаю ярлыки: {len(pending_links)}...")
@@ -360,13 +421,17 @@ async def save_media(client, entity, opts, rep):
         if error:
             rep.log(f"Ярлыки созданы с ошибкой: {error}")
 
-    gigabytes = f"{stats['bytes'] / 1024 ** 3:.2f} ГБ"
+    gigabytes = f"{stats['bytes'] / 1024**3:.2f} ГБ"
     if opts.dry_run:
-        rep.log(f"Медиа (пробный режим): постов {stats['posts']}, к скачиванию {stats['files']} файлов "
-                f"(~{gigabytes}), уже есть {stats['skipped']}")
+        rep.log(
+            f"Медиа (пробный режим): постов {stats['posts']}, к скачиванию {stats['files']} файлов "
+            f"(~{gigabytes}), уже есть {stats['skipped']}"
+        )
     else:
-        rep.log(f"Медиа: постов {stats['posts']}, скачано {stats['files']} ({gigabytes}), "
-                f"уже было {stats['skipped']}, ошибок {stats['failed']}, ярлыков {len(pending_links)}")
+        rep.log(
+            f"Медиа: постов {stats['posts']}, скачано {stats['files']} ({gigabytes}), "
+            f"уже было {stats['skipped']}, ошибок {stats['failed']}, ярлыков {len(pending_links)}"
+        )
 
     if cancelled:
         raise Cancelled

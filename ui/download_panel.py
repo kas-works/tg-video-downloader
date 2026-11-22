@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 
 from core.common import DateRange, Options
 from core.layout import NAV_NAME
+from core.navigator import view_path
 from core.tz import DEFAULT_TZ
 from core.utils import safe_name
 from ui.checkbox import CheckBox
@@ -287,7 +288,11 @@ class DownloadPanel(QFrame):
         QDesktopServices.openUrl(QUrl.fromLocalFile(target))
 
     def _open_navigator(self):
-        path = join(self._channel_dir(), NAV_NAME)
+        root = self._channel_dir()
+        if not exists(join(root, NAV_NAME)):
+            return
+        # после скачивания выборки первый раз откроется копия с выделением, потом обычный файл
+        path = view_path(root)
         if exists(path):
             QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 

@@ -1,5 +1,5 @@
 from os import makedirs
-from os.path import join
+from os.path import exists, join  # ← ИЗМЕНЕНО: добавлен exists
 
 from core.layout import META_NAME, TEXTS_DIR
 from core.meta import load_meta, save_meta
@@ -27,20 +27,33 @@ async def save_posts(client, entity, opts, rep):
             done += step(group, opts.limit)
 
             post = next((m for m in group if m.text), None)
-            if post and not any(is_skipped(m) for m in group):  # «авторские» заглушки пропускаем
+            if post and not any(
+                is_skipped(m) for m in group
+            ):  # «авторские» заглушки пропускаем
                 count += 1
+                opts.touched.add(post.id)  # ← ДОБАВЛЕНО: пост попал в выборку запуска
                 if not opts.dry_run:
+                    text_path = join(texts_dir, f"{post.id}.md")  # ← ИЗМЕНЕНО
+                    is_new = not exists(text_path)  # ← ДОБАВЛЕНО
                     # файл сохраняется и сразу защищается от редактирования
-                    write_locked(join(texts_dir, f"{post.id}.md"), format_post(post.text))
+                    write_locked(text_path, format_post(post.text))
+                    if is_new:  # ← ДОБАВЛЕНО: текста раньше не было
+                        opts.fresh.add(post.id)
 
-                    meta.setdefault(str(post.id), {}).update({
-                        "date": post.date.replace(tzinfo=None).isoformat(timespec="minutes"),
-                        "views": post.views or 0,
-                        "title": make_title(post),   # заголовок без markdown
-                        "length": len(post.raw_text),
-                    })
+                    meta.setdefault(str(post.id), {}).update(
+                        {
+                            "date": post.date.replace(tzinfo=None).isoformat(
+                                timespec="minutes"
+                            ),
+                            "views": post.views or 0,
+                            "title": make_title(post),  # заголовок без markdown
+                            "length": len(post.raw_text),
+                        }
+                    )
 
-            rep.progress(done, total, f"тексты: {unit} {done}/{total}, сохранено {count}")
+            rep.progress(
+                done, total, f"тексты: {unit} {done}/{total}, сохранено {count}"
+            )
     finally:
         if not opts.dry_run:
             save_meta(meta_path, meta)  # данные сохраняем всегда, даже при остановке

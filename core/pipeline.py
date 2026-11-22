@@ -1,11 +1,22 @@
 from asyncio import to_thread
+from datetime import datetime
 
 from core.common import DateRange
 from core.media import save_media
-from core.navigator import build_navigator
+from core.meta import save_last_run
+from core.navigator import build_navigator, known_posts
 from core.posts import save_posts
 from core.tidy import tidy_texts
 from core.utils import channel_folder
+
+
+def scope_label(limit):
+    """Что запрашивали в этом запуске: подпись для заметки в навигаторе."""
+    if isinstance(limit, DateRange):
+        return f"период {limit.label()}"
+    if limit:
+        return f"последние {limit} постов"
+    return "все посты"
 
 
 async def download_channel(client, entity, opts, rep):
@@ -16,6 +27,11 @@ async def download_channel(client, entity, opts, rep):
     rep.log(f"Канал: {title}")
     result = {"texts": None, "media": None}
     root = channel_folder(opts.out_dir, entity)
+
+    # какие посты уже лежали в папке до этого запуска: нужно, чтобы потом показать «уже скачано»
+    known_before = await to_thread(known_posts, root)
+    opts.touched.clear()
+    opts.fresh.clear()
 
     if not opts.dry_run:
         # тексты из старых мест переезжают в «Текст постов», копии в папках постов убираются
@@ -33,25 +49,30 @@ async def download_channel(client, entity, opts, rep):
         rep.check()
 
     if not opts.dry_run:
+        selected = sorted(
+            opts.touched
+        )  # последняя выборка: посты, которые запрошены в этом запуске
+        # «уже скачано» = запрошено, было в папке раньше и ничего нового для него не скачано
+        already = sorted((opts.touched & known_before) - opts.fresh)
+        await to_thread(
+            save_last_run,
+            root,
+            {
+                "when": datetime.now().isoformat(timespec="seconds"),
+                "scope": scope_label(opts.limit),
+                "requested": len(selected),
+                "selected": selected,
+                "already": already,
+            },
+        )
+        if already:
+            rep.log(
+                f"Уже скачано раньше: {len(already)} из {len(selected)} запрошенных постов."
+            )
+
         rep.log("Строю навигатор...")
         try:
-            # передаём период, если скачивали по датам
-            period = opts.limit if isinstance(opts.limit, DateRange) else None
-            await to_thread(build_navigator, root, rep, opts.timezone, period)
-
-            # после успешного создания навигатора удаляем служебный 0_meta.json
-            from os import remove
-            from os.path import exists, join
-
-            from core.layout import META_NAME
-
-            meta_path = join(root, META_NAME)
-            if exists(meta_path):
-                try:
-                    remove(meta_path)
-                except OSError:
-                    pass
-
+            await to_thread(build_navigator, root, rep, opts.timezone, selected)
         except PermissionError:
             rep.log(
                 "Не удалось записать 0_navigator.xlsx: закройте его в Excel и повторите."
