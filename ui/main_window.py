@@ -45,7 +45,7 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle(APP_TITLE)
         self.resize(1100, 700)
-        self.setMinimumSize(900, 600)
+        self.setMinimumSize(320, 480)
 
         self.worker = TelegramWorker()
         self.registration = RegistrationView()

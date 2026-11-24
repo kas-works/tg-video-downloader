@@ -79,6 +79,9 @@ QPushButton[role="danger"]:hover { background: $hover; }
 QPushButton:disabled { color: $muted; }
 QPushButton[role="primary"]:disabled { background: $border; color: $muted; }
 QPushButton[role="flat"]:disabled { color: $muted; }
+QPushButton[role="icon"] { background: transparent; color: $accent; padding: 4px 6px; font-size: 18px; }
+QPushButton[role="icon"]:hover { background: $hover; }
+QPushButton[role="icon"]:disabled { color: $muted; }
 QPushButton[role="danger"]:disabled { color: $muted; border: 1px solid $border; }
 
 QPushButton[role="date"] { text-align: left; padding: 10px 14px; background: $field; border: 1px solid $border; border-radius: 10px; }

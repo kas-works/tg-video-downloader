@@ -2,6 +2,7 @@ from zlib import crc32
 
 from PySide6.QtCore import QSize, Qt, Signal, Slot
 from PySide6.QtWidgets import (
+    QBoxLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -23,6 +24,16 @@ from ui.widgets import ROW_HEIGHT, ChannelDelegate, StatCard, make_avatar
 SIDEBAR_WIDTH = 330
 USER_AVATAR = 38
 
+# --- адаптивная вёрстка ---
+COMPACT_BREAK = 640  # окно уже этого — одна колонка
+EXPAND_BREAK = 664  # окно шире этого — снова две (зазор против мигания на границе)
+SIDEBAR_MIN = 220
+SIDEBAR_MAX = 340
+SIDEBAR_RATIO = 0.32
+ICON_ONLY_WIDTH = 300  # сайдбар уже этого — «Обновить» становится иконкой
+PANEL_COMPACT_BREAK = 600  # правая колонка уже этого — панель в столбик
+NO_LIMIT = 16777215  # QWIDGETSIZE_MAX: снять ограничение ширины
+
 
 def fmt(number):
     return f"{number:,}".replace(",", " ")
@@ -38,13 +49,20 @@ class MainView(QWidget):
         self._current_id = None
         self._summary_text = ""
         self._user = ""
+        self._compact = False  # одна колонка
+        self._detail = False  # в узком режиме открыт канал
+        self._panel_compact = False
+        self._refresh_icon = False
+        self._sizing = False  # защита от повторного входа при смене минимумов
         self.panel = DownloadPanel()
 
         root = QHBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-        root.addWidget(self._build_sidebar())
-        root.addWidget(self._build_content(), 1)
+        self.sidebar = self._build_sidebar()
+        self.content = self._build_content()
+        root.addWidget(self.sidebar)
+        root.addWidget(self.content, 1)
 
     # ---------- левая панель ----------
 
@@ -89,6 +107,9 @@ class MainView(QWidget):
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
         self.list.currentItemChanged.connect(self._on_current)
+        # клик открывает канал в узком режиме, даже если он уже выделен
+        self.list.itemClicked.connect(self._on_item_clicked)
+        self.list.itemActivated.connect(self._on_item_clicked)
         layout.addWidget(self.list, 1)
 
         divider = QFrame()
@@ -137,6 +158,7 @@ class MainView(QWidget):
         layout = QVBoxLayout(page)
         layout.setContentsMargins(40, 36, 40, 36)
         layout.setSpacing(22)
+        self._page_layout = layout
 
         header = QHBoxLayout()
         header.setSpacing(18)
@@ -148,6 +170,10 @@ class MainView(QWidget):
         self.title.setWordWrap(True)
         self.subtitle = QLabel("")
         self.subtitle.setProperty("role", "muted")
+        # длинный username не должен распирать окно на узкой ширине
+        self.subtitle.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
         self.id_label = QLabel("")
         self.id_label.setProperty("role", "muted")
         self.id_label.setTextInteractionFlags(
@@ -168,6 +194,7 @@ class MainView(QWidget):
         stats.addWidget(self.videos_card)
         stats.addStretch(1)
         layout.addLayout(stats)
+        self._stats_row = stats
 
         layout.addWidget(self.panel)
         layout.addStretch(1)
@@ -181,7 +208,133 @@ class MainView(QWidget):
         page.setAutoFillBackground(False)  # после setWidget: Qt включает заливку сам
         scroll.viewport().setAutoFillBackground(False)
         self.pages.addWidget(scroll)
-        return self.pages
+
+        # полоса «назад»: видна только в узком режиме, когда открыт канал.
+        # Она снаружи прокрутки, поэтому не уезжает вместе с содержимым.
+        self.back_btn = QPushButton("←  Назад")
+        self.back_btn.setProperty("role", "flat")
+        self.back_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.back_btn.setToolTip("Вернуться к списку каналов")
+        self.back_btn.clicked.connect(self.show_list)
+
+        self.back_bar = QWidget()
+        self.back_bar.setObjectName("backBar")
+        back_layout = QHBoxLayout(self.back_bar)
+        back_layout.setContentsMargins(8, 8, 8, 0)
+        back_layout.setSpacing(0)
+        back_layout.addWidget(self.back_btn)
+        back_layout.addStretch(1)
+        self.back_bar.hide()
+
+        container = QWidget()
+        outer = QVBoxLayout(container)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        outer.addWidget(self.back_bar)
+        outer.addWidget(self.pages, 1)
+        return container
+
+    # ---------- адаптивная вёрстка ----------
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._apply_width()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._apply_width()
+
+    def _apply_width(self):
+        """Пересчитывает колонки от текущей ширины. Вызывается только от Qt, не рекурсивно."""
+        if self._sizing:
+            return
+        self._sizing = True
+        try:
+            width = self.width()
+
+            if self._compact and width >= EXPAND_BREAK:
+                self._compact = False
+                self._detail = False
+            elif not self._compact and width < COMPACT_BREAK:
+                self._compact = True
+                # узкое окно: сразу показываем выбранный канал,
+                # список уходит за стрелку «назад»
+                self._detail = self._current_id is not None
+
+            if self._compact:
+                # сайдбар должен занять всю ширину, а не остаться фиксированным
+                self.sidebar.setMinimumWidth(0)
+                self.sidebar.setMaximumWidth(NO_LIMIT)
+                sidebar_width = width
+            else:
+                sidebar_width = max(
+                    SIDEBAR_MIN, min(SIDEBAR_MAX, round(width * SIDEBAR_RATIO))
+                )
+                self.sidebar.setFixedWidth(sidebar_width)
+
+            content_width = width if self._compact else max(0, width - sidebar_width)
+            self._set_panel_compact(content_width < PANEL_COMPACT_BREAK)
+            self._set_refresh_icon(self._compact or sidebar_width < ICON_ONLY_WIDTH)
+            self._apply_visibility()
+        finally:
+            self._sizing = False
+
+    def _set_panel_compact(self, compact):
+        """Правая колонка узкая: отступы меньше, карточки и панель в столбик."""
+        if self._panel_compact == compact:
+            return
+        self._panel_compact = compact
+        side, top = (12, 16) if compact else (40, 36)
+        self._page_layout.setContentsMargins(side, top, side, top)
+        self._page_layout.setSpacing(16 if compact else 22)
+        self._stats_row.setDirection(
+            QBoxLayout.Direction.TopToBottom
+            if compact
+            else QBoxLayout.Direction.LeftToRight
+        )
+        self.panel.set_compact(compact)
+
+    def _set_refresh_icon(self, icon_only):
+        if self._refresh_icon == icon_only:
+            return
+        self._refresh_icon = icon_only
+        self.refresh_btn.setText("↻" if icon_only else "Обновить")
+        self.refresh_btn.setProperty("role", "icon" if icon_only else "flat")
+        # динамическое свойство меняется только после переприменения стиля
+        self.refresh_btn.style().unpolish(self.refresh_btn)
+        self.refresh_btn.style().polish(self.refresh_btn)
+
+    def _apply_visibility(self):
+        """В узком режиме видна ровно одна колонка: скрытый виджет занимает 0 px."""
+        if self._compact:
+            # канала нет — показывать нечего, остаётся список
+            detail = self._detail and self._current_id is not None
+            self.sidebar.setVisible(not detail)
+            self.content.setVisible(detail)
+            self.back_bar.setVisible(detail)
+        else:
+            self.sidebar.setVisible(True)
+            self.content.setVisible(True)
+            self.back_bar.setVisible(False)
+
+    @Slot()
+    def show_list(self):
+        """Стрелка «назад»: выходим из канала и снимаем выделение в списке,
+        чтобы при следующем сужении окна канал не открывался сам."""
+        self._detail = False
+        self._current_id = None
+        if self.list.currentItem() is not None:
+            self.list.setCurrentItem(
+                None
+            )  # сбрасывает текущий элемент -> _on_current(None)
+        self.list.clearSelection()  # убирает подсветку строки
+        self.pages.setCurrentIndex(0)
+        self._apply_visibility()
+
+    def _on_item_clicked(self, item):
+        if self._compact and item is not None:
+            self._detail = True
+            self._apply_visibility()
 
     # ---------- данные ----------
 
@@ -217,7 +370,9 @@ class MainView(QWidget):
             f"Каналов и групп: {len(channels)}" if channels else "Каналов не найдено"
         )
         self._filter(self.search.text())
-        self.set_refreshing(False)  # ← добавь эту строку
+        self.set_refreshing(False)
+        self._detail = False  # список обновился — в узком режиме показываем его
+        self._apply_visibility()
 
     @Slot(object, int, int)
     def set_counts(self, channel_id, photos, videos):
@@ -244,20 +399,12 @@ class MainView(QWidget):
 
                 # если этот канал сейчас выбран — обновляем большую аватарку
                 if channel_id == self._current_id:
-                    from ui.avatar import show_avatar
-
                     show_avatar(self.avatar, info.name, info.id, 76, path)
                 break
 
     def current_info(self):
         item = self.list.currentItem()
         return item.data(Qt.ItemDataRole.UserRole) if item else None
-
-    def set_locked(self, locked):
-        """Пока идёт скачивание, выбрать другой канал нельзя."""
-        self.list.setEnabled(not locked)
-        self.search.setEnabled(not locked)
-        self.summary.setText("Идёт скачивание…" if locked else self._summary_text)
 
     def refresh(self):
         self.list.viewport().update()
@@ -277,13 +424,12 @@ class MainView(QWidget):
         if current is None:
             self._current_id = None
             self.pages.setCurrentIndex(0)
+            self._detail = False  # выделения нет — в узком режиме остаётся список
+            self._apply_visibility()
             return
 
         info = current.data(Qt.ItemDataRole.UserRole)
         self._current_id = info.id
-
-        # большая аватарка справа — теперь с реальным фото
-        from ui.avatar import show_avatar
 
         show_avatar(
             self.avatar, info.name, info.id, 76, getattr(info, "avatar_path", None)
@@ -303,9 +449,6 @@ class MainView(QWidget):
         self.refresh_btn.setEnabled(not refreshing)
         if refreshing:
             self.summary.setText("Обновление…")
-        else:
-            # текст вернётся сам, когда придёт новый список каналов
-            pass
 
     def set_locked(self, locked):
         """Пока идёт скачивание, выбрать другой канал нельзя."""

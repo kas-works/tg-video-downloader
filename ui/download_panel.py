@@ -4,6 +4,7 @@ from os.path import exists, join, normpath
 from PySide6.QtCore import Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
+    QBoxLayout,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -75,10 +76,12 @@ class DownloadPanel(QFrame):
         self._timezone = DEFAULT_TZ
         self._running = False
         self._stopping = False
+        self._compact = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(28, 24, 28, 24)
         layout.setSpacing(16)
+        self._panel_layout = layout
 
         title = QLabel("Скачивание")
         title.setProperty("role", "h2")
@@ -96,6 +99,7 @@ class DownloadPanel(QFrame):
             checks.addWidget(box)
         checks.addStretch(1)
         layout.addLayout(checks)
+        self._checks = checks
 
         # сколько постов
         limit_row = QHBoxLayout()
@@ -111,6 +115,7 @@ class DownloadPanel(QFrame):
         limit_row.addWidget(self.limit)
         limit_row.addStretch(1)
         layout.addLayout(limit_row)
+        self._limit_row = limit_row
 
         # период по датам: виден, только когда выбран пункт «Период по датам»
         self.range_box = QWidget()
@@ -141,6 +146,7 @@ class DownloadPanel(QFrame):
         dates_row.addWidget(self.date_to)
         dates_row.addStretch(1)
         range_layout.addLayout(dates_row)
+        self._dates_row = dates_row
 
         self.range_hint = ElidedLabel()
         self.range_hint.setProperty("role", "muted")
@@ -164,6 +170,7 @@ class DownloadPanel(QFrame):
         folder_row.addWidget(self.choose)
         folder_row.addWidget(open_folder)
         layout.addLayout(folder_row)
+        self._folder_row = folder_row
 
         self.folder_hint = ElidedLabel()
         self.folder_hint.setProperty("role", "muted")
@@ -189,6 +196,7 @@ class DownloadPanel(QFrame):
         buttons.addWidget(self.stop)
         buttons.addStretch(1)
         layout.addLayout(buttons)
+        self._buttons = buttons
 
         # состояние и прогресс
         self.status = ElidedLabel()
@@ -225,7 +233,7 @@ class DownloadPanel(QFrame):
         footer.addStretch(1)
         footer.addWidget(self.navigator)
         layout.addLayout(footer)
-
+        self._footer = footer
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(1000)
@@ -258,6 +266,34 @@ class DownloadPanel(QFrame):
             box.update()
         for button in (self.date_from, self.date_to):
             button.refresh()
+
+    def set_compact(self, compact):
+        """Узкая колонка: подписи и кнопки в столбик, поля на всю ширину.
+        Виджеты те же самые, меняется только направление рядов — сигналы и состояние не трогаются."""
+        if self._compact == compact:
+            return
+        self._compact = compact
+
+        direction = (
+            QBoxLayout.Direction.TopToBottom
+            if compact
+            else QBoxLayout.Direction.LeftToRight
+        )
+        for row, wide_spacing in (
+            (self._checks, 30),
+            (self._limit_row, 14),
+            (self._dates_row, 12),
+            (self._folder_row, 10),
+            (self._buttons, 10),
+            (self._footer, 0),
+        ):
+            row.setDirection(direction)
+            row.setSpacing(8 if compact else wide_spacing)
+
+        side, top = (14, 16) if compact else (28, 24)
+        self._panel_layout.setContentsMargins(side, top, side, top)
+        self._panel_layout.setSpacing(12 if compact else 16)
+        self.limit.setMinimumWidth(0 if compact else 220)
 
     def _channel_dir(self):
         return join(self._out_dir, safe_name(self._info.name)) if self._info else ""
