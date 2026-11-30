@@ -172,8 +172,9 @@ class TelegramWorker(QObject):
                 await logout(self._client)
         await self._close_client()
 
-    def load_avatar(self, *args, **kwargs):
-        pass
+    def load_avatar(self, profile_id):
+        """Фото аккаунта: качаем в своём потоке, результат придёт сигналом avatar_loaded."""
+        self._submit(self._load_avatar(profile_id))
 
     # ---------- фото аккаунта ----------
 

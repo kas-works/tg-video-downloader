@@ -288,7 +288,6 @@ async def save_media(client, entity, opts, rep):
             if post and post.text:
                 external_url = find_external_video_url(post.text)
 
-            # Также проверяем webpage-превью
             if not external_url:
                 for m in group:
                     webpage = getattr(m, "web_preview", None) or getattr(
@@ -299,17 +298,14 @@ async def save_media(client, entity, opts, rep):
                         if external_url:
                             break
 
-            if external_url and opts.videos:
-                # Есть внешнее видео — качаем его через yt-dlp, обычные медиа пропускаем
-                photos = []
-                videos = []
-                external_video = True
-            else:
-                external_video = False
-                videos = [m for m in group if m.video] if opts.videos else []
-                photos = (
-                    [m for m in group if m.photo and not m.video] if opts.photos else []
-                )
+            # Обычные медиа поста — всегда собираем, если включены
+            videos = [m for m in group if m.video] if opts.videos else []
+            photos = (
+                [m for m in group if m.photo and not m.video] if opts.photos else []
+            )
+
+            # Внешнее видео — дополнительно, не вместо
+            external_video = bool(external_url and opts.videos)
 
             targets = build_targets(
                 root, PHOTO_DIR, post_id, photos, ".jpg"
@@ -331,7 +327,7 @@ async def save_media(client, entity, opts, rep):
 
             # Скачивание внешнего видео (YouTube / VK)
             if external_video and external_url and not opts.dry_run:
-                video_path = join(root, VIDEO_DIR, f"{post_id}.mp4")
+                video_path = join(root, VIDEO_DIR, f"{post_id}_ext.mp4")
                 if exists(video_path):
                     stats["skipped"] += 1
                 else:
