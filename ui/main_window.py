@@ -1,6 +1,9 @@
+from pathlib import Path
+
 from PySide6.QtCore import Slot
 from PySide6.QtWidgets import (
     QApplication,
+    QFileDialog,
     QInputDialog,
     QLineEdit,
     QMainWindow,
@@ -18,6 +21,7 @@ from core.settings import (
     profile_session,
     save_settings,
 )
+from core.utils import safe_name
 from ui.login_view import LoginView
 from ui.main_view import MainView
 from ui.profiles_view import ProfilesView
@@ -38,16 +42,14 @@ class MainWindow(QMainWindow):
     def __init__(self, settings):
         super().__init__()
         self.settings = settings
-        self.profile = None  # открытый профиль
-        self.pending = None  # новый профиль: сохраняется, когда Telegram принял ключи
-        self.account_name = ""  # имя аккаунта в Telegram
-        self.downloading = False  # идёт скачивание или оценка объёма
+        self.profile = None
+        self.pending = None
+        self.account_name = ""
+        self.downloading = False
 
         self.setWindowTitle(APP_TITLE)
         self.resize(1100, 700)
-        self.setMinimumSize(
-            480, 500
-        )  # 480 > 330 (ширина сайдбара), чтобы избежать конфликтов layout
+        self.setMinimumSize(480, 500)
 
         self.worker = TelegramWorker()
         self.registration = RegistrationView()
@@ -110,7 +112,6 @@ class MainWindow(QMainWindow):
         return box.clickedButton() is yes
 
     def refuse_while_downloading(self):
-        """True, если идёт скачивание: профиль менять и выходить из аккаунта сейчас нельзя."""
         if self.downloading:
             QMessageBox.information(self, APP_TITLE, "Сначала остановите скачивание.")
         return self.downloading
@@ -127,7 +128,6 @@ class MainWindow(QMainWindow):
             self.show_profiles()
 
     def on_login_screen(self):
-        """Сигналы входа, пришедшие после ухода с экрана входа, игнорируем."""
         return self.stack.currentWidget() is self.login
 
     # ---------- регистрация и профили ----------
@@ -156,15 +156,13 @@ class MainWindow(QMainWindow):
         if self.downloading:
             return
         self.main.set_refreshing(True)
-        self.worker.load_channels()  # перезагрузит список
-        # если канал выбран — обновим и счётчики
+        self.worker.load_channels()
         info = self.main.current_info()
         if info:
             self.worker.load_counts(info.id)
 
     @Slot(str, str)
     def on_registered(self, api_id, api_hash):
-        # один ключ — один профиль: те же ключи в двух профилях означали бы общий лимит
         for existing in self.settings["profiles"]:
             if existing["api_id"] == api_id:
                 self.show_registration(
@@ -207,13 +205,11 @@ class MainWindow(QMainWindow):
             return
 
         if self.profile and self.profile["id"] == profile_id:
-            self.worker.release()  # освобождаем файл входа, иначе Windows не даст его удалить
+            self.worker.release()
             self.profile = None
             self.main.set_channels([])
         delete_profile_files(profile)
-        remove_avatar(
-            profile_id
-        )  # сохранённое фото аккаунта удаляется вместе с профилем
+        remove_avatar(profile_id)
         self.settings["profiles"] = [
             p for p in self.settings["profiles"] if p["id"] != profile_id
         ]
@@ -225,11 +221,37 @@ class MainWindow(QMainWindow):
             self.show_registration()
 
     def commit_profile(self):
-        """Telegram принял ключи: только теперь профиль попадает в настройки."""
         if self.pending:
             self.settings["profiles"].append(self.pending)
             self.pending = None
             save_settings(self.settings)
+
+    # ---------- папка профиля (Задача 1) ----------
+
+    def ask_out_dir(self, profile):
+        start_dir = self.settings.get("out_dir") or str(Path.home())
+        base = QFileDialog.getExistingDirectory(
+            self,
+            f"Куда сохранять посты для профиля «{display_name(profile)}»?\n"
+            "Внутри выбранной папки будет создана папка этого профиля.",
+            start_dir,
+            QFileDialog.Option.ShowDirsOnly,
+        )
+        if not base:
+            return
+
+        target = Path(base) / safe_name(display_name(profile))
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.warning(
+                self,
+                APP_TITLE,
+                f"Не удалось создать папку:\n{target}\n\n{exc}\n"
+                "Будет использована папка по умолчанию.",
+            )
+            return
+        profile["out_dir"] = str(target)
 
     # ---------- вход ----------
 
@@ -245,7 +267,6 @@ class MainWindow(QMainWindow):
         if not self.on_login_screen():
             return
         if self.pending:
-            # опечатка в только что введённых ключах: возвращаем введённое для исправления
             values = (self.pending["api_id"], self.pending["api_hash"])
             self.pending = None
             self.show_registration(error=text, values=values)
@@ -261,7 +282,7 @@ class MainWindow(QMainWindow):
     def on_qr_ready(self, url, lifetime):
         if not self.on_login_screen():
             return
-        self.commit_profile()  # QR выдан, значит Telegram принял ключи
+        self.commit_profile()
         self.login.show_qr(url, lifetime)
 
     @Slot()
@@ -284,18 +305,19 @@ class MainWindow(QMainWindow):
         if not self.on_login_screen() or not self.profile:
             return
 
+        # Останавливаем таймер обновления QR-кода, чтобы он не тикал на фоне
+        self.login._timer.stop()
+
         profile = self.profile
         owner = profile.get("tg_user_id")
         if owner is not None and owner != tg_id:
-            # в профиль пытается войти другой аккаунт: отклоняем и завершаем его вход в приложении.
-            # Фото чужого аккаунта не загружается, поэтому оно не может заменить фото владельца
             self.worker.reject_account()
             self.login.show_error(OWNER_MISMATCH)
             return
 
         self.commit_profile()
         if owner is None:
-            profile["tg_user_id"] = tg_id  # профиль привязан к этому аккаунту навсегда
+            profile["tg_user_id"] = tg_id
 
         if not profile.get("name"):
             text, ok = QInputDialog.getText(
@@ -308,17 +330,23 @@ class MainWindow(QMainWindow):
             chosen = text.strip() if ok else ""
             profile["name"] = (chosen or name)[:NAME_LIMIT]
 
+        if not profile.get("out_dir"):
+            self.ask_out_dir(profile)
+
         save_settings(self.settings)
         self.account_name = name
-        # сначала показываем сохранённое фото (если есть), свежее подгрузится следом
+
         self.main.set_user(display_name(profile), avatar_file(profile["id"]))
         self.stack.setCurrentWidget(self.main)
         self.worker.load_channels()
-        self.worker.load_avatar(profile["id"])
 
-    @Slot(str, str)
+        # Небольшая задержка перед загрузкой аватара, чтобы избежать database is locked
+        from PySide6.QtCore import QTimer
+
+        QTimer.singleShot(500, lambda: self.worker.load_avatar(profile["id"]))
+
+    @Slot(str, object)
     def on_avatar_loaded(self, profile_id, path):
-        """Фото аккаунта скачано: обновляем его внизу слева и в списке профилей."""
         if self.profile and self.profile["id"] == profile_id:
             self.main.set_user_avatar(path or None)
         if self.stack.currentWidget() is self.profiles:

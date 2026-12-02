@@ -1,6 +1,14 @@
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
 
 MY_TELEGRAM = "https://my.telegram.org"
 
@@ -16,7 +24,7 @@ STEPS = (
 
 
 class CredentialsView(QWidget):
-    submitted = Signal(str, str)   # api_id, api_hash
+    submitted = Signal(str, str)  # api_id, api_hash
     back = Signal()
 
     def __init__(self, parent=None):
@@ -31,8 +39,10 @@ class CredentialsView(QWidget):
 
         title = QLabel("Подключение к Telegram")
         title.setProperty("role", "title")
-        intro = QLabel("Для входа нужны ключи вашего приложения Telegram: api_id и api_hash. "
-                       "Они бесплатные и хранятся только на этом компьютере.")
+        intro = QLabel(
+            "Для входа нужны ключи вашего приложения Telegram: api_id и api_hash. "
+            "Они бесплатные и хранятся только на этом компьютере."
+        )
         intro.setProperty("role", "muted")
         intro.setWordWrap(True)
         body.addWidget(title)
@@ -110,7 +120,9 @@ class CredentialsView(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self._fit_card()
-        QTimer.singleShot(0, self._fit_card)  # повторно, когда шрифты и стили уже применены
+        QTimer.singleShot(
+            0, self._fit_card
+        )  # повторно, когда шрифты и стили уже применены
         self.api_id.setFocus()
 
     def show_error(self, text):

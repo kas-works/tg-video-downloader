@@ -2,7 +2,15 @@ from math import ceil
 from time import monotonic
 
 from PySide6.QtCore import Qt, QTimer, Signal, Slot
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QProgressBar,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
 
 from ui.layout_utils import centered_scroll, fit_card
 from ui.widgets import QrWidget
@@ -68,7 +76,9 @@ class LoginView(QWidget):
         self.bind_note.setWordWrap(True)
         right.addWidget(self.bind_note)
 
-        note = QLabel("Если включена двухфакторная защита, после сканирования появится запрос облачного пароля.")
+        note = QLabel(
+            "Если включена двухфакторная защита, после сканирования появится запрос облачного пароля."
+        )
         note.setProperty("role", "muted")
         note.setWordWrap(True)
         right.addWidget(note)
@@ -127,10 +137,14 @@ class LoginView(QWidget):
     def set_profile(self, name, bound):
         self.profile_label.setText(f"Профиль: {name}")
         if bound:
-            self.bind_note.setText("Войти можно только тем аккаунтом Telegram, к которому привязан этот профиль.")
+            self.bind_note.setText(
+                "Войти можно только тем аккаунтом Telegram, к которому привязан этот профиль."
+            )
         else:
-            self.bind_note.setText("Профиль привяжется к аккаунту, с которого вы войдёте первым. "
-                                   "Другой аккаунт в него войти уже не сможет.")
+            self.bind_note.setText(
+                "Профиль привяжется к аккаунту, с которого вы войдёте первым. "
+                "Другой аккаунт в него войти уже не сможет."
+            )
         QTimer.singleShot(0, self._fit)
 
     @Slot()
@@ -168,4 +182,6 @@ class LoginView(QWidget):
     def _tick(self):
         left = max(0.0, self._deadline - monotonic())
         self.bar.setValue(int(left * 10))
-        self.countdown.setText(f"Код обновится через {ceil(left)} с" if left > 0 else "Обновляю код…")
+        self.countdown.setText(
+            f"Код обновится через {ceil(left)} с" if left > 0 else "Обновляю код…"
+        )

@@ -84,7 +84,8 @@ class ProfilesView(QWidget):
 
         name = display_name(profile)
         avatar = make_avatar(AVATAR)
-        # фото аккаунта из кэша; пока его нет (или у аккаунта нет фото), показывается буква
+
+        # Здесь вызывается show_avatar, который мы только что восстановили в ui/avatar.py
         show_avatar(
             avatar,
             name,

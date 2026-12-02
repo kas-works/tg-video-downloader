@@ -7,7 +7,7 @@ from traceback import print_exc, print_exception  # ← ИЗМЕНЕНО: доб
 from PySide6.QtCore import QObject, Signal
 
 from core.auth import login_qr, logout, make_client
-from core.avatars import save_avatar
+from core.avatars import remove_avatar, save_avatar  # <--- ДОБАВИТЬ remove_avatar
 from core.channels import count_media, download_channel_avatars, list_channels
 from core.common import Cancelled, Reporter
 from core.pipeline import download_channel
@@ -180,16 +180,32 @@ class TelegramWorker(QObject):
 
     async def _load_avatar(self, profile_id):
         try:
-            # file=bytes: фото приходит в памяти, поэтому нет путаницы с именами файлов и расширениями
-            data = await self._client.download_profile_photo(
-                "me", file=bytes, download_big=False
-            )
-            path = save_avatar(
-                profile_id, data
-            )  # None, если у аккаунта нет фото: старое фото убирается
-        except Exception:
-            print_exc()  # причина видна в терминале
+            # Даём клиенту время завершить все операции после входа
+            from asyncio import sleep
+
+            await sleep(1.0)
+
+            # Запрашиваем самые свежие данные аккаунта напрямую с серверов Telegram
+            me = await self._client.get_me()
+
+            # Проверяем, есть ли фото на сервере прямо сейчас
+            if not me.photo:
+                print(
+                    "Фото аккаунта: у аккаунта нет фото в Telegram (или оно скрыто настройками приватности)"
+                )
+                remove_avatar(profile_id)
+                self.avatar_loaded.emit(profile_id, "")
+                return
+
+            # Скачиваем актуальное фото в виде байтов
+            data = await self._client.download_profile_photo(me, file=bytes)
+            path = save_avatar(profile_id, data)
+
+        except Exception as e:
+            print(f"Ошибка при загрузке аватара: {e}")
+            print_exc()
             return
+
         print(
             f"Фото аккаунта: {'сохранено в ' + path if path else 'у аккаунта нет фото'}"
         )

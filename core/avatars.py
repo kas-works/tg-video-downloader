@@ -28,10 +28,15 @@ def remove_avatar(profile_id):
 def save_avatar(profile_id, data):
     """data: байты картинки или None (у аккаунта нет фото).
     Возвращает путь к файлу или None, если фото нет."""
-    if not data:
-        remove_avatar(profile_id)
-        return None
     path = avatar_path(profile_id)
+
+    if not data:
+        # ИЗМЕНЕНИЕ: Если в Telegram нет фото, мы НЕ удаляем аватар,
+        # который пользователь мог установить вручную!
+        if exists(path):
+            return path
+        return None
+
     tmp = f"{path}.tmp"
     with open(tmp, "wb") as f:
         f.write(data)

@@ -1,6 +1,23 @@
 from PySide6.QtCore import QPointF, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QDesktopServices,
+    QIcon,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+)
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
 
 from ui import theme
 from ui.layout_utils import centered_scroll, fit_card
@@ -69,7 +86,11 @@ class SecretField(QLineEdit):
         return self.echoMode() == QLineEdit.EchoMode.Normal
 
     def _flip(self):
-        self.setEchoMode(QLineEdit.EchoMode.Password if self.revealed() else QLineEdit.EchoMode.Normal)
+        self.setEchoMode(
+            QLineEdit.EchoMode.Password
+            if self.revealed()
+            else QLineEdit.EchoMode.Normal
+        )
         self.refresh_icon()
 
     def hide_text(self):
@@ -85,7 +106,7 @@ class SecretField(QLineEdit):
 
 
 class RegistrationView(QWidget):
-    submitted = Signal(str, str)   # api_id, api_hash
+    submitted = Signal(str, str)  # api_id, api_hash
     back = Signal()
 
     def __init__(self, parent=None):
@@ -120,8 +141,10 @@ class RegistrationView(QWidget):
         open_site.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(MY_TELEGRAM)))
         column.addWidget(open_site, 0, Qt.AlignmentFlag.AlignLeft)
 
-        note = QLabel("Если сайт показывает «ERROR», отключите VPN, попробуйте другой браузер "
-                      "или повторите позже.")
+        note = QLabel(
+            "Если сайт показывает «ERROR», отключите VPN, попробуйте другой браузер "
+            "или повторите позже."
+        )
         note.setProperty("role", "muted")
         note.setWordWrap(True)
         column.addWidget(note)
@@ -150,8 +173,10 @@ class RegistrationView(QWidget):
 
         title = QLabel("Ваши ключи")
         title.setProperty("role", "h2")
-        intro = QLabel("Ключи принадлежат только вам: у каждого человека должны быть свои. "
-                       "Не показывайте api_hash другим.")
+        intro = QLabel(
+            "Ключи принадлежат только вам: у каждого человека должны быть свои. "
+            "Не показывайте api_hash другим."
+        )
         intro.setProperty("role", "muted")
         intro.setWordWrap(True)
         column.addWidget(title)
@@ -169,8 +194,10 @@ class RegistrationView(QWidget):
         self.error.hide()
         column.addWidget(self.error)
 
-        bind = QLabel("Профиль привяжется к аккаунту Telegram, с которого вы войдёте первым. "
-                      "Другой аккаунт войти в него не сможет.")
+        bind = QLabel(
+            "Профиль привяжется к аккаунту Telegram, с которого вы войдёте первым. "
+            "Другой аккаунт войти в него не сможет."
+        )
         bind.setProperty("role", "muted")
         bind.setWordWrap(True)
         column.addWidget(bind)
@@ -196,7 +223,7 @@ class RegistrationView(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
-        self.api_id.refresh_icon()    # на случай, если тему сменили, пока экран был закрыт
+        self.api_id.refresh_icon()  # на случай, если тему сменили, пока экран был закрыт
         self.api_hash.refresh_icon()
         self._fit()
         QTimer.singleShot(0, self._fit)  # повторно, когда шрифты и стили уже применены
