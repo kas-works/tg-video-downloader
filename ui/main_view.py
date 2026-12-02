@@ -69,7 +69,6 @@ class MainView(QWidget):
     def _build_sidebar(self):
         sidebar = QFrame()
         sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(SIDEBAR_WIDTH)
         layout = QVBoxLayout(sidebar)
         layout.setContentsMargins(10, 14, 10, 10)
         layout.setSpacing(8)
@@ -168,6 +167,9 @@ class MainView(QWidget):
         self.title = QLabel("")
         self.title.setProperty("role", "title")
         self.title.setWordWrap(True)
+        self.title.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
         self.subtitle = QLabel("")
         self.subtitle.setProperty("role", "muted")
         # длинный username не должен распирать окно на узкой ширине

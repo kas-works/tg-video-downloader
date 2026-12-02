@@ -315,6 +315,7 @@ def render(root, data, tz_name, emphasized=frozenset()):
         None,
     )  # band: 0 - голубой, 1 - персиковый; первый день всегда голубой
     total_files = 0
+
     for post_id in data.post_ids:
         date, views, title, length = to_row(data.entries[post_id], tz_name)
         if date is not None:
@@ -323,9 +324,30 @@ def render(root, data, tz_name, emphasized=frozenset()):
             current_day = date.date()  # посты без даты остаются в цвете предыдущего дня
 
         bold = post_id in emphasized
-        fill = (strong if bold else base)[band]
+
+        # Получаем медиа и наличие текста для текущего поста
         post_photos = data.photos.get(post_id, [])
         post_videos = data.videos.get(post_id, [])
+        has_text = post_id in data.texts
+
+        # --- НОВАЯ ЛОГИКА: Заполнение пустого заголовка ---
+        if not title or not str(title).strip():
+            if not has_text:  # Если текстового файла (.md) вообще нет
+                if len(post_photos) > 0 and len(post_videos) == 0:
+                    title = "{фото, без текста}"
+                elif len(post_videos) > 0 and len(post_photos) == 0:
+                    # Проверяем расширение: .webm — это стандарт для видео-сообщений (кружочков) в Telegram
+                    if any(f.lower().endswith(".webm") for f in post_videos):
+                        title = "{видео-сообщение, без текста}"
+                    else:
+                        title = "{видео, без текста}"
+                elif len(post_photos) > 0 and len(post_videos) > 0:
+                    title = "{фото и видео, без текста}"
+                else:
+                    title = "{пустой пост}"
+        # ----------------------------------------------------
+
+        fill = (strong if bold else base)[band]
 
         posts_ws.append(
             [post_id, date, views, title, length, len(post_photos), len(post_videos)]

@@ -95,19 +95,6 @@ async def download_channel(client, entity, opts, rep):
         try:
             selected = opts.fresh if opts.fresh else None
             await to_thread(build_navigator, root, rep, opts.timezone, selected)
-
-            from os import remove
-            from os.path import exists
-
-            from core.layout import META_NAME
-
-            meta_path = join(root, META_NAME)
-            if exists(meta_path):
-                try:
-                    remove(meta_path)
-                except OSError:
-                    pass
-
         except PermissionError:
             rep.log(
                 "Не удалось записать 0_navigator.xlsx: закройте его в Excel и повторите."

@@ -5,7 +5,7 @@ from re import sub
 from stat import S_IREAD, S_IWRITE
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from dotenv import load_dotenv, find_dotenv
+from dotenv import find_dotenv, load_dotenv
 from openpyxl import Workbook
 from openpyxl.styles import Font
 from openpyxl.workbook.protection import WorkbookProtection
@@ -18,9 +18,9 @@ load_dotenv(find_dotenv())
 
 RAW_CHANNELS = getenv("TG_CHANNEL")
 OUT_DIR = "posts"
-LIMIT = 5          # None: все посты; число, например 5: только последние 5 (для теста)
+LIMIT = 5  # None: все посты; число, например 5: только последние 5 (для теста)
 DRY_RUN = False
-LOGOUT_AFTER = False   # True: после сохранения выйти из аккаунта (сессия удалится)
+LOGOUT_AFTER = False  # True: после сохранения выйти из аккаунта (сессия удалится)
 
 if not RAW_CHANNELS:
     raise SystemExit("Заполните TG_CHANNEL в .env")
@@ -35,9 +35,11 @@ def safe_name(text, max_len=60):
     text = sub(r'[\\/:*?"<>|\n\r]+', " ", text or "").strip()
     return text[:max_len] or "channel"
 
+
 SKIP_PHRASES = (
     "due to copyright infringement",  # This message couldn't be displayed ... due to copyright infringement.
 )
+
 
 def is_skipped(msg):
     """True для сообщений, которые не нужно сохранять."""
@@ -52,9 +54,12 @@ def make_title(msg, max_len=100):
             return line.strip()[:max_len]
     return ""
 
+
 def protect_workbook(wb, ws):
     """Защита структуры книги без пароля. Лист не защищаем, чтобы работала сортировка."""
-    wb.security = WorkbookProtection(lockStructure=True)  # листы нельзя добавить, удалить, переименовать
+    wb.security = WorkbookProtection(
+        lockStructure=True
+    )  # листы нельзя добавить, удалить, переименовать
 
 
 def add_read_only_flag(path):
@@ -82,12 +87,14 @@ def add_read_only_flag(path):
 def save_protected(wb, ws, path):
     """Сохраняет файл с защитой и ставит атрибут «только чтение»."""
     if exists(path):
-        chmod(path, S_IWRITE)  # снимаем атрибут, иначе повторный запуск не сможет перезаписать файл
+        chmod(
+            path, S_IWRITE
+        )  # снимаем атрибут, иначе повторный запуск не сможет перезаписать файл
 
     protect_workbook(wb, ws)
     wb.save(path)
     add_read_only_flag(path)
-    chmod(path, S_IREAD)       # файл всегда открывается только для чтения
+    chmod(path, S_IREAD)  # файл всегда открывается только для чтения
 
 
 async def save_channel(client, channel):
@@ -99,7 +106,9 @@ async def save_channel(client, channel):
     wb = Workbook()
     ws = wb.active
     ws.title = "Посты"
-    ws.append(["id", "дата", "просмотры", "заголовок", "фото", "видео", "длина", "файл"])
+    ws.append(
+        ["id", "дата", "просмотры", "заголовок", "фото", "видео", "длина", "файл"]
+    )
 
     count = 0
     # reverse=True: от старых постов к новым (при LIMIT вернутся последние посты)
@@ -111,23 +120,27 @@ async def save_channel(client, channel):
         with open(join(folder, file_name), "w", encoding="utf-8") as f:
             f.write(msg.text)  # в .md остаётся форматирование
 
-        ws.append([
-            msg.id,
-            msg.date.replace(tzinfo=None),   # настоящая дата (Excel не принимает дату с часовым поясом)
-            msg.views or 0,
-            make_title(msg),            # в Excel заголовок без markdown
-            "да" if msg.photo else "нет",
-            "да" if msg.video else "нет",
-            len(msg.raw_text),          # длина чистого текста, без символов разметки
-            file_name,
-        ])
+        ws.append(
+            [
+                msg.id,
+                msg.date.replace(
+                    tzinfo=None
+                ),  # настоящая дата (Excel не принимает дату с часовым поясом)
+                msg.views or 0,
+                make_title(msg),  # в Excel заголовок без markdown
+                "да" if msg.photo else "нет",
+                "да" if msg.video else "нет",
+                len(msg.raw_text),  # длина чистого текста, без символов разметки
+                file_name,
+            ]
+        )
 
         # кликабельная ссылка с полным путём к файлу
         full_path = abspath(join(folder, file_name))
         cell = ws.cell(row=ws.max_row, column=8)
         cell.value = f'=HYPERLINK("{full_path}", "{file_name}")'
         cell.font = Font(color="0563C1", underline="single")
-        ws.cell(row=ws.max_row, column=2).number_format = "YYYY-MM-DD HH:MM"
+        ws.cell(row=ws.max_row, column=2).number_format = "DD.MM.YYYY - HH:MM"
 
         count += 1
         print(f"\r[{title}] сохранено постов: {count}", end="", flush=True)
@@ -135,11 +148,12 @@ async def save_channel(client, channel):
     for column, width in zip("ABCDEFGH", (10, 18, 12, 60, 8, 8, 8, 14)):
         ws.column_dimensions[column].width = width
 
-    ws.freeze_panes = "A2"                    # закрепляем первую строку (заголовки)
+    ws.freeze_panes = "A2"  # закрепляем первую строку (заголовки)
     ws.auto_filter.ref = f"A1:H{ws.max_row}"  # стрелки сортировки и фильтра
 
     save_protected(wb, ws, join(folder, "0_index.xlsx"))
     print(f"\n[{title}] готово: {count} постов -> {folder}")
+
 
 async def main(client):
     await client.connect()
@@ -158,7 +172,9 @@ async def main(client):
             try:
                 await save_channel(client, parse_channel(raw))
             except ValueError:
-                print(f"Канал {raw.strip()} не найден: проверьте ID и что аккаунт подписан на канал.")
+                print(
+                    f"Канал {raw.strip()} не найден: проверьте ID и что аккаунт подписан на канал."
+                )
 
         if LOGOUT_AFTER:
             await logout(client)  # logout.py

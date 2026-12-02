@@ -237,6 +237,9 @@ class DownloadPanel(QFrame):
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(1000)
+        self.log.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
+        )  # <-- ДОБАВИТЬ
         self.log.setFixedHeight(170)
         self.log.hide()
         layout.addWidget(self.log)

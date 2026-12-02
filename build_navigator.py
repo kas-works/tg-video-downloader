@@ -21,7 +21,7 @@ from save_posts import OUT_DIR, save_protected
 
 INDEX_NAME = "0_index.xlsx"  # таблица с текстами постов (из save_posts.py)
 NAV_NAME = "0_navigator.xlsx"  # имя навигатора, можно поменять
-DATE_FORMAT = "YYYY-MM-DD HH:MM"
+DATE_FORMAT = "DD.MM.YYYY - HH:MM"
 LINK_FONT = Font(color="0563C1", underline="single")
 
 

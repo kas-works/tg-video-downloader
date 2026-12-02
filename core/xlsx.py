@@ -7,7 +7,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from openpyxl.styles import Font
 from openpyxl.workbook.protection import WorkbookProtection
 
-DATE_FORMAT = "YYYY-MM-DD HH:MM"
+DATE_FORMAT = "DD.MM.YYYY - HH:MM"
 LINK_FONT = Font(color="0563C1", underline="single")
 
 

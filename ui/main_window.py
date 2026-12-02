@@ -45,7 +45,9 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle(APP_TITLE)
         self.resize(1100, 700)
-        self.setMinimumSize(320, 480)
+        self.setMinimumSize(
+            480, 500
+        )  # 480 > 330 (ширина сайдбара), чтобы избежать конфликтов layout
 
         self.worker = TelegramWorker()
         self.registration = RegistrationView()
