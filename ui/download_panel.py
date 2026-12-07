@@ -376,6 +376,7 @@ class DownloadPanel(QFrame):
 
         self._running = True
         self._stopping = False
+        self.navigator.setEnabled(False)
         self.log.clear()
         if isinstance(limit, DateRange):
             self.add_log(f"Период: {limit.label()}")
@@ -402,6 +403,7 @@ class DownloadPanel(QFrame):
         if self._running and not self._stopping:
             self._stopping = True
             self.status.set_full_text("Останавливаю…")
+            self.navigator.setEnabled(False)
             self._update_buttons()
             self.stop_requested.emit()
 
@@ -423,7 +425,11 @@ class DownloadPanel(QFrame):
             self.date_to,
         ):
             widget.setEnabled(not self._running)
-        has_navigator = bool(self._info) and exists(join(self._channel_dir(), NAV_NAME))
+        has_navigator = (
+            bool(self._info)
+            and not self._running
+            and exists(join(self._channel_dir(), NAV_NAME))
+        )
         self.navigator.setEnabled(has_navigator)
 
     # ---------- ход работы (приходит из потока Telegram) ----------

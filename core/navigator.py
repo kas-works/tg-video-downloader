@@ -442,9 +442,9 @@ def view_path(root):
 # ---------- главная функция ----------
 
 
-def build_navigator(root, rep, tz_name, selected=None):
+def build_navigator(root, rep, tz_name, selected=None, date_range=None):
     """Строит обычный навигатор 0_navigator.xlsx (раскраска по дням, без выделения).
-    Если передан selected (посты последней выборки) и это часть таблицы, дополнительно собирает временную
+    Если передан selected или date_range, дополнительно собирает временную
     копию с выделением для «Открыть навигатор». Возвращает (постов, файлов) или None."""
     data = collect(root, rep, tz_name)
     if data is None:
@@ -467,17 +467,32 @@ def build_navigator(root, rep, tz_name, selected=None):
             data.legacy, rep
         )  # старый индекс удаляем только после успешного сохранения
 
-    if (
-        selected is None
-    ):  # пересборка без нового запуска: состояние просмотра не трогаем
+    # Если ничего не передано для выделения, завершаем
+    if selected is None and date_range is None:
         return len(data.post_ids), total_files
 
-    emphasized = set(selected) & set(data.post_ids)
+    # Определяем, какие посты выделять
+    if date_range is not None:
+        # Выделяем ВСЕ посты, дата которых попадает в указанный период,
+        # независимо от того, были они скачаны в этом запуске или раньше.
+        emphasized = set()
+        for post_id in data.post_ids:
+            date, _, _, _ = to_row(data.entries[post_id], tz_name)
+            if date is not None:
+                if date_range.start <= date.date() <= date_range.end:
+                    emphasized.add(post_id)
+        scope_text = f"период {date_range.label()}"
+    else:
+        # Старая логика для режима "последние N постов"
+        emphasized = set(selected) & set(data.post_ids) if selected else set()
+        scope_text = f"последние {len(emphasized)} постов"
+
     last = load_last_run(root)
     clean_previews(root)
     last["preview"], last["preview_file"] = "", ""
+    last["scope"] = scope_text  # Сохраняем описание для всплывающей подсказки в Excel
 
-    # выделять всё подряд бессмысленно: выборка должна быть частью таблицы
+    # Выделять всё подряд бессмысленно: выборка должна быть частью таблицы
     if emphasized and len(emphasized) < len(data.post_ids):
         preview_wb, _ = render(root, data, tz_name, emphasized)
         add_legend(preview_wb, last)
@@ -493,5 +508,6 @@ def build_navigator(root, rep, tz_name, selected=None):
             )
         except OSError as error:
             rep.log(f"Не удалось подготовить просмотр с выделением: {error}")
+
     save_last_run(root, last)
     return len(data.post_ids), total_files

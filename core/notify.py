@@ -16,11 +16,23 @@ def _open_path(path: str) -> None:
         pass
 
 
+def _resolve_navigator(folder: str, stable_nav: str | None) -> str | None:
+    """Путь к навигатору в момент клика (а не в момент показа уведомления).
+    view_path отдаст временную копию с выделением, если она ещё не использована,
+    иначе — обычный 0_navigator.xlsx."""
+    try:
+        from core.navigator import view_path  # локальный импорт: без циклов при старте
+
+        path = view_path(folder)
+        if path and Path(path).exists():
+            return path
+    except Exception:
+        pass
+    return stable_nav if stable_nav and Path(stable_nav).exists() else None
+
+
 def notify_start(channel_title: str, new_count: int | None = None) -> None:
-    """
-    Уведомление о начале скачивания.
-    new_count — сколько новых постов нашли при проверке.
-    """
+    """Уведомление о начале скачивания."""
     if new_count is None:
         title = "Начинаю скачивание"
         message = f"Канал «{channel_title}»"
@@ -50,11 +62,11 @@ def notify_finished(
     downloaded: int = 0,
     navigator_path: str | Path | None = None,
 ) -> None:
-    """
-    Финальное уведомление с кнопками.
-    """
+    """Финальное уведомление с кнопками.
+    Кнопка «Открыть навигатор» одноразовая: после нажатия уведомление
+    пересоздаётся уже без неё."""
     folder = str(Path(channel_folder).resolve())
-    nav = str(Path(navigator_path).resolve()) if navigator_path else None
+    stable_nav = str(Path(navigator_path).resolve()) if navigator_path else None
     avatar = channel_avatar_file(channel_id)
 
     if downloaded == 0:
@@ -64,28 +76,50 @@ def notify_finished(
         title = f"Папка канала «{channel_title}» обновлена"
         message = f"Скачано {downloaded} новых постов"
 
-    buttons = [
-        {
-            "activationType": "protocol",
-            "arguments": "http:open_folder",
-            "content": "Открыть папку канала",
-        }
-    ]
-    if nav and Path(nav).exists():
-        buttons.append(
+    def _buttons(with_navigator: bool):
+        buttons = [
             {
                 "activationType": "protocol",
-                "arguments": "http:open_navigator",
-                "content": "Открыть навигатор",
+                "arguments": "http:open_folder",
+                "content": "Открыть папку канала",
             }
-        )
+        ]
+        if with_navigator:
+            buttons.append(
+                {
+                    "activationType": "protocol",
+                    "arguments": "http:open_navigator",
+                    "content": "Открыть навигатор",
+                }
+            )
+        return buttons
+
+    def _replace_without_navigator():
+        """Показываем то же уведомление, но без кнопки навигатора."""
+
+        def _show():
+            try:
+                toast(
+                    title,
+                    f"{message}\nНавигатор открыт",
+                    icon=avatar,
+                    app_id=APP_ID,
+                    duration="short",
+                    buttons=_buttons(False),
+                    on_click=lambda args: _open_path(folder),
+                    on_dismissed=lambda *args: None,
+                )
+            except Exception:
+                pass
+
+        threading.Thread(target=_show, daemon=True).start()
 
     def on_click(args):
         action = args.get("arguments", "")
-        if action == "http:open_folder":
-            _open_path(folder)
-        elif action == "http:open_navigator" and nav:
-            _open_path(nav)
+        if action == "http:open_navigator":
+            path = _resolve_navigator(folder, stable_nav)
+            _open_path(path or folder)
+            _replace_without_navigator()  # кнопка «исчезает»
         else:
             _open_path(folder)
 
@@ -96,7 +130,7 @@ def notify_finished(
                 message,
                 icon=avatar,
                 app_id=APP_ID,
-                buttons=buttons,
+                buttons=_buttons(bool(stable_nav and Path(stable_nav).exists())),
                 on_click=on_click,
                 on_dismissed=lambda *args: None,
             )

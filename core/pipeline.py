@@ -77,8 +77,35 @@ async def download_channel(client, entity, opts, rep):
 
     # ----- 3. Обычное скачивание -----
     if not opts.dry_run:
-        await to_thread(tidy_texts, root, rep)
-        rep.check()
+        rep.log("Строю навигатор...")
+        try:
+            from core.common import DateRange
+
+            # Если задан период дат, передаем его целиком.
+            # Навигатор сам проверит даты и выделит все подходящие посты (даже старые).
+            # Если задано "последние N", передаем только реально скачанные (fresh).
+            if isinstance(opts.limit, DateRange):
+                await to_thread(
+                    build_navigator,
+                    root,
+                    rep,
+                    opts.timezone,
+                    selected=None,
+                    date_range=opts.limit,
+                )
+            else:
+                await to_thread(
+                    build_navigator,
+                    root,
+                    rep,
+                    opts.timezone,
+                    selected=opts.fresh if opts.fresh else None,
+                    date_range=None,
+                )
+        except PermissionError:
+            rep.log(
+                "Не удалось записать 0_navigator.xlsx: закройте его в Excel и повторите."
+            )
 
     if opts.texts:
         rep.log("Сохраняю тексты постов...")
