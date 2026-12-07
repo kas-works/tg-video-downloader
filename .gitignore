@@ -1,6 +1,5 @@
 # Мои файлы
-/videos/*
-/posts/*
+/.zed/.tasks.json
 
 /.continue
 /output
