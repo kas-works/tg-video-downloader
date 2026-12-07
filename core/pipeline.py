@@ -93,7 +93,15 @@ async def download_channel(client, entity, opts, rep):
     if not opts.dry_run:
         rep.log("Строю навигатор...")
         try:
-            selected = opts.fresh if opts.fresh else None
+            # Если был задан период дат, выделяем все посты, попавшие в этот период.
+            # Если было задано "последние N", выделяем только те, что реально скачались.
+            from core.common import DateRange
+
+            if isinstance(opts.limit, DateRange):
+                selected = opts.touched if opts.touched else None
+            else:
+                selected = opts.fresh if opts.fresh else None
+
             await to_thread(build_navigator, root, rep, opts.timezone, selected)
         except PermissionError:
             rep.log(
