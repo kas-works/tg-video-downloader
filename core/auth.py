@@ -8,7 +8,7 @@ from telethon.errors import SessionPasswordNeededError
 from core.common import Cancelled
 from core.settings import session_path
 
-QR_LIFETIME = 30  # секунд жизни одного QR-кода
+QR_LIFETIME = 60  # секунд жизни одного QR-кода
 
 
 def make_client(api_id, api_hash, session=None):
