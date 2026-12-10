@@ -93,7 +93,14 @@ class DownloadPanel(QFrame):
         self.texts = CheckBox("Тексты постов")
         self.photos = CheckBox("Фото")
         self.videos = CheckBox("Видео")
-        for box in (self.texts, self.photos, self.videos):
+        self.youtube = CheckBox("Видео из YouTube")
+
+        for box in (
+            self.texts,
+            self.photos,
+            self.videos,
+            self.youtube,
+        ):  # <--- ИЗМЕНЕНО: добавлен self.youtube
             box.setChecked(True)
             box.toggled.connect(self._update_buttons)
             checks.addWidget(box)
@@ -393,6 +400,7 @@ class DownloadPanel(QFrame):
                 texts=self.texts.isChecked(),
                 photos=self.photos.isChecked(),
                 videos=self.videos.isChecked(),
+                download_youtube=self.youtube.isChecked(),  # <--- ДОБАВЛЕНО
                 limit=limit,
                 dry_run=dry_run,
                 timezone=self._timezone,
@@ -409,7 +417,10 @@ class DownloadPanel(QFrame):
 
     def _update_buttons(self, *args):
         chosen = (
-            self.texts.isChecked() or self.photos.isChecked() or self.videos.isChecked()
+            self.texts.isChecked()
+            or self.photos.isChecked()
+            or self.videos.isChecked()
+            or self.youtube.isChecked()
         )
         ready = self._info is not None and not self._running
         self.start.setEnabled(ready and chosen)
@@ -419,12 +430,14 @@ class DownloadPanel(QFrame):
             self.texts,
             self.photos,
             self.videos,
+            self.youtube,
             self.limit,
             self.choose,
             self.date_from,
             self.date_to,
         ):
             widget.setEnabled(not self._running)
+
         has_navigator = (
             bool(self._info)
             and not self._running

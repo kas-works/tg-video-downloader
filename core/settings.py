@@ -21,6 +21,7 @@ DEFAULTS = {
     "out_dir": "",
     "theme": "dark",
     "timezone": DEFAULT_TZ,
+    "download_youtube": True,  # <--- ДОБАВЛЕНО: по умолчанию включено
 }
 
 

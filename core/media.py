@@ -145,96 +145,165 @@ async def download_file(msg, target, rep, on_percent):
     return False
 
 
-YOUTUBE_RE = re.compile(
-    r"(https?://)?(www\.)?(youtube\.com/watch\?v=|youtu\.be/|youtube\.com/shorts/)[\w\-]+",
-    re.IGNORECASE,
-)
-VK_RE = re.compile(
-    r"(https?://)?(www\.)?vk\.com/(video|clip)[\w\-\?\=&]+",
-    re.IGNORECASE,
-)
+from telethon.tl.types import MessageEntityTextUrl, MessageEntityUrl
 
 
-def find_external_video_url(text: str) -> str | None:
-    """Ищет первую ссылку на YouTube или VK в тексте."""
-    if not text:
+def find_external_video_url_in_message(msg) -> str | None:
+    """
+    Ищет ссылку на YouTube или VK в сообщении Telegram.
+    Очищает результат от маркеров списка (*, -) и пробелов.
+    """
+    if not msg:
         return None
-    for pattern in (YOUTUBE_RE, VK_RE):
-        match = pattern.search(text)
-        if match:
-            url = match.group(0)
-            if not url.startswith("http"):
-                url = "https://" + url
+
+    # 1. Проверяем открытый текст (добавлена поддержка /live/)
+    if msg.text:
+        patterns = [
+            # YouTube: watch, shorts, live
+            r"(https?://(?:www\.)?(?:youtube\.com/(?:watch\?v=|shorts/|live/)|youtu\.be/)[a-zA-Z0-9_-]+(?:[?&]\S*)?)",
+            # VK: video, clip
+            r"(https?://(?:www\.)?vk\.com/(?:video|clip)(?:-?\d+_\d+)(?:[?&]\S*)?)",
+        ]
+        for pattern in patterns:
+            match = re.search(pattern, msg.text, re.IGNORECASE)
+            if match:
+                # .strip() удалит ведущие '* ', '- ' и пробелы
+                url = match.group(1).strip(" \t\n\r*-_")
+                return url
+
+    # 2. Проверяем сущности (entities)
+    if hasattr(msg, "entities") and msg.entities:
+        for entity in msg.entities:
+            url = None
+            if isinstance(entity, MessageEntityTextUrl):
+                url = entity.url
+            elif isinstance(entity, MessageEntityUrl) and msg.text:
+                url = msg.text[entity.offset : entity.offset + entity.length]
+
+            if url:
+                # Очищаем от возможных маркеров списка или пробелов
+                url = url.strip(" \t\n\r*-_")
+                if (
+                    "youtube.com" in url
+                    or "youtu.be" in url
+                    or "vk.com/video" in url
+                    or "vk.com/clip" in url
+                ):
+                    return url
+
+    # 3. Проверяем web-превью
+    webpage = getattr(msg, "web_preview", None) or getattr(
+        getattr(msg, "media", None), "webpage", None
+    )
+    if webpage and getattr(webpage, "url", None):
+        url = webpage.url.strip(" \t\n\r*-_")
+        if (
+            "youtube.com" in url
+            or "youtu.be" in url
+            or "vk.com/video" in url
+            or "vk.com/clip" in url
+        ):
             return url
+
     return None
 
 
 def download_external_video(url: str, target_path: str, rep) -> bool:
     """
-    Скачивает видео с YouTube/VK в хорошем качестве (до 1080p).
+    Скачивает видео с YouTube/VK.
+    Сначала пытается взять до 1080p. Если YouTube блокирует,
+    автоматически пробует базовое качество (360p-480p).
     """
+    # 1. Очистка URL
+    url = url.strip(" \t\n\r*-_")
+    if not url.startswith("http"):
+        url = "https://" + url.lstrip("/")
+
+    # 2. Проверка FFmpeg
+    if shutil.which("ffmpeg") is None:
+        rep.log("❌ ОШИБКА: FFmpeg не найден в системе. Скачивание видео невозможно.")
+        return False
 
     target = Path(target_path)
     target.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory() as tmpdir:
         outtmpl = str(Path(tmpdir) / "video.%(ext)s")
+        info = None
 
-        ydl_opts = {
+        # --- ПОПЫТКА 1: Высокое качество (до 1080p) ---
+        rep.log(f"🔍 Ищу видео: {url}")
+        opts_hq = {
             "outtmpl": outtmpl,
-            "format": "bv*[height<=1080]+ba/b[height<=1080]",
+            "format": "bestvideo[height<=1080]+bestaudio/best[height<=1080]",
             "merge_output_format": "mp4",
             "quiet": True,
-            "no_warnings": False,  # временно, чтобы видеть предупреждения
-            "noprogress": True,
-            "retries": 10,
-            "fragment_retries": 10,
+            "no_warnings": True,  # Скрываем технические варнинги, чтобы не пугать пользователя
             "noplaylist": True,
-            "remote_components": ["ejs:github"],  # критически важно
-            "extractor_args": {
-                "youtube": {
-                    "player_client": ["android", "web", "tv"],
-                }
-            },
         }
 
         try:
-            with YoutubeDL(ydl_opts) as ydl:
+            with YoutubeDL(opts_hq) as ydl:
                 info = ydl.extract_info(url, download=True)
+        except Exception as e:
+            rep.log(f"⚠️ Высокое качество недоступно: {str(e)[:80]}...")
 
-            if not info:
-                rep.log("yt-dlp не вернул информацию о видео")
-                return False
+        # --- ПОПЫТКА 2: Аварийный режим (360p-480p) ---
+        if not info:
+            rep.log("⚠️ Пробую скачать в базовом качестве (360p-480p)...")
+            opts_lq = {
+                "outtmpl": outtmpl,
+                "format": "best[height<=480]",
+                "merge_output_format": "mp4",
+                "quiet": True,
+                "no_warnings": True,
+                "noplaylist": True,
+            }
+            try:
+                with YoutubeDL(opts_lq) as ydl:
+                    info = ydl.extract_info(url, download=True)
+            except Exception as e:
+                rep.log(f"❌ Ошибка в базовом режиме: {str(e)[:80]}...")
 
-            # Ищем скачанный файл
-            downloaded = None
-            for name in os.listdir(tmpdir):
-                path = Path(tmpdir) / name
-                if path.is_file() and path.suffix.lower() in {
-                    ".mp4",
-                    ".mkv",
-                    ".webm",
-                    ".mov",
-                }:
-                    downloaded = path
-                    break
-
-            if not downloaded:
-                rep.log("Файл после скачивания не найден")
-                return False
-
-            height = info.get("height")
-            format_id = info.get("format_id") or info.get("format")
-            tbr = info.get("tbr")
-            rep.log(f"Скачано: {format_id} | {height}p | ~{tbr}k")
-
-            final_path = target.with_suffix(".mp4")
-            shutil.move(str(downloaded), str(final_path))
-            return True
-
-        except Exception as error:
-            rep.log(f"Ошибка yt-dlp: {error}")
+        # --- ПРОВЕРКА РЕЗУЛЬТАТА ---
+        if not info:
+            rep.log(
+                "❌ YouTube: Не удалось скачать видео ни в одном качестве. Пропуск."
+            )
             return False
+
+        # Ищем скачанный файл во временной папке
+        downloaded = None
+        for name in os.listdir(tmpdir):
+            path = Path(tmpdir) / name
+            if path.is_file() and path.suffix.lower() in {
+                ".mp4",
+                ".mkv",
+                ".webm",
+                ".mov",
+            }:
+                downloaded = path
+                break
+
+        if not downloaded:
+            rep.log("❌ Файл не найден после скачивания (внутренняя ошибка yt-dlp).")
+            return False
+
+        # Финальный отчет
+        actual_height = info.get("height", "???")
+        title = info.get("title", "video")
+
+        if actual_height and actual_height >= 720:
+            rep.log(f"✅ YouTube: '{title}' успешно скачан в {actual_height}p")
+        else:
+            rep.log(
+                f"⚠️ YouTube: '{title}' скачан в {actual_height}p (максимум, что позволил YouTube)"
+            )
+
+        # Перемещаем в целевую папку
+        final_path = target.with_suffix(".mp4")
+        shutil.move(str(downloaded), str(final_path))
+        return True
 
 
 async def save_media(client, entity, opts, rep):
@@ -283,10 +352,31 @@ async def save_media(client, entity, opts, rep):
             post_id = post.id if post else group[0].id
             opts.touched.add(post_id)  # ← ДОБАВЛЕНО: пост попал в выборку запуска
 
-            # Ищем внешнюю ссылку на видео (YouTube / VK)
+            # Ищем внешнюю ссылку на видео (YouTube / VK) в любом сообщении группы
             external_url = None
-            if post and post.text:
-                external_url = find_external_video_url(post.text)
+
+            # Сначала ищем в основном текстовом сообщении
+            if post:
+                external_url = find_external_video_url_in_message(post)
+                if external_url:
+                    rep.log(f"[DEBUG] Найдена ссылка в посте {post.id}: {external_url}")
+
+            # Если не нашли, проверяем остальные сообщения в группе (например, только картинка с превью)
+            if not external_url:
+                for m in group:
+                    external_url = find_external_video_url_in_message(m)
+                    if external_url:
+                        rep.log(
+                            f"[DEBUG] Найдена ссылка в медиа/превью поста: {external_url}"
+                        )
+                        break
+
+            # Внешнее видео — дополнительно, не вместо.
+            external_video = bool(
+                external_url and opts.videos and getattr(opts, "download_youtube", True)
+            )
+
+            rep.log(f"[DEBUG] Итоговый флаг external_video: {external_video}")
 
             if not external_url:
                 for m in group:
@@ -296,7 +386,22 @@ async def save_media(client, entity, opts, rep):
                     if webpage and getattr(webpage, "url", None):
                         external_url = find_external_video_url(webpage.url)
                         if external_url:
+                            rep.log(
+                                f"[DEBUG] Найдена ссылка в web_preview: {external_url}"
+                            )
                             break
+
+            # Внешнее видео — дополнительно, не вместо
+            external_video = bool(
+                external_url and opts.videos and getattr(opts, "download_youtube", True)
+            )
+
+            # --- ВРЕМЕННАЯ ОТЛАДКА: добавь эту строку ---
+            rep.log(
+                f"[DEBUG] external_url={external_url}, opts.videos={opts.videos}, download_youtube={getattr(opts, 'download_youtube', 'NOT FOUND')}"
+            )
+            rep.log(f"[DEBUG] Итоговый флаг external_video: {external_video}")
+            # ---------------------------------------------
 
             # Обычные медиа поста — всегда собираем, если включены
             videos = [m for m in group if m.video] if opts.videos else []
@@ -304,8 +409,11 @@ async def save_media(client, entity, opts, rep):
                 [m for m in group if m.photo and not m.video] if opts.photos else []
             )
 
-            # Внешнее видео — дополнительно, не вместо
-            external_video = bool(external_url and opts.videos)
+            # Внешнее видео — дополнительно, не вместо.
+            # Проверяем и videos, и download_youtube (с защитой getattr на случай старых объектов)
+            external_video = bool(
+                external_url and opts.videos and getattr(opts, "download_youtube", True)
+            )
 
             targets = build_targets(
                 root, PHOTO_DIR, post_id, photos, ".jpg"
