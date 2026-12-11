@@ -400,7 +400,7 @@ class DownloadPanel(QFrame):
                 texts=self.texts.isChecked(),
                 photos=self.photos.isChecked(),
                 videos=self.videos.isChecked(),
-                download_youtube=self.youtube.isChecked(),  # <--- ДОБАВЛЕНО
+                download_youtube=self.youtube.isChecked(),  # <-- Это должно быть
                 limit=limit,
                 dry_run=dry_run,
                 timezone=self._timezone,

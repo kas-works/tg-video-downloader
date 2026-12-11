@@ -14,6 +14,7 @@ from sys import platform
 from tempfile import TemporaryDirectory
 
 from telethon.errors import FloodWaitError
+from telethon.tl.types import MessageEntityTextUrl, MessageEntityUrl
 from yt_dlp import YoutubeDL
 
 from core.common import Cancelled
@@ -145,33 +146,34 @@ async def download_file(msg, target, rep, on_percent):
     return False
 
 
-from telethon.tl.types import MessageEntityTextUrl, MessageEntityUrl
-
-
 def find_external_video_url_in_message(msg) -> str | None:
     """
-    Ищет ссылку на YouTube или VK в сообщении Telegram.
-    Очищает результат от маркеров списка (*, -) и пробелов.
+    Ищет ссылку на YouTube или VK в сообщении.
     """
     if not msg:
         return None
 
-    # 1. Проверяем открытый текст (добавлена поддержка /live/)
+    # Проверяем открытый текст
     if msg.text:
-        patterns = [
-            # YouTube: watch, shorts, live
-            r"(https?://(?:www\.)?(?:youtube\.com/(?:watch\?v=|shorts/|live/)|youtu\.be/)[a-zA-Z0-9_-]+(?:[?&]\S*)?)",
-            # VK: video, clip
-            r"(https?://(?:www\.)?vk\.com/(?:video|clip)(?:-?\d+_\d+)(?:[?&]\S*)?)",
-        ]
-        for pattern in patterns:
-            match = re.search(pattern, msg.text, re.IGNORECASE)
-            if match:
-                # .strip() удалит ведущие '* ', '- ' и пробелы
-                url = match.group(1).strip(" \t\n\r*-_")
-                return url
+        # Простая регулярка для YouTube
+        match = re.search(
+            r"(https?://(?:www\.)?(?:youtube\.com/watch\?v=|youtu\.be/|youtube\.com/shorts/|youtube\.com/live/)[\w\-]+)",
+            msg.text,
+            re.IGNORECASE,
+        )
+        if match:
+            return match.group(1)
 
-    # 2. Проверяем сущности (entities)
+        # Простая регулярка для VK
+        match = re.search(
+            r"(https?://(?:www\.)?vk\.com/(?:video|clip)[\w\-\?\=\&]+)",
+            msg.text,
+            re.IGNORECASE,
+        )
+        if match:
+            return match.group(1)
+
+    # Проверяем сущности (скрытые ссылки)
     if hasattr(msg, "entities") and msg.entities:
         for entity in msg.entities:
             url = None
@@ -180,23 +182,20 @@ def find_external_video_url_in_message(msg) -> str | None:
             elif isinstance(entity, MessageEntityUrl) and msg.text:
                 url = msg.text[entity.offset : entity.offset + entity.length]
 
-            if url:
-                # Очищаем от возможных маркеров списка или пробелов
-                url = url.strip(" \t\n\r*-_")
-                if (
-                    "youtube.com" in url
-                    or "youtu.be" in url
-                    or "vk.com/video" in url
-                    or "vk.com/clip" in url
-                ):
-                    return url
+            if url and (
+                "youtube.com" in url
+                or "youtu.be" in url
+                or "vk.com/video" in url
+                or "vk.com/clip" in url
+            ):
+                return url
 
-    # 3. Проверяем web-превью
+    # Проверяем web-превью
     webpage = getattr(msg, "web_preview", None) or getattr(
         getattr(msg, "media", None), "webpage", None
     )
     if webpage and getattr(webpage, "url", None):
-        url = webpage.url.strip(" \t\n\r*-_")
+        url = webpage.url
         if (
             "youtube.com" in url
             or "youtu.be" in url
@@ -211,8 +210,7 @@ def find_external_video_url_in_message(msg) -> str | None:
 def download_external_video(url: str, target_path: str, rep) -> bool:
     """
     Скачивает видео с YouTube/VK.
-    Сначала пытается взять до 1080p. Если YouTube блокирует,
-    автоматически пробует базовое качество (360p-480p).
+    Адаптировано для обычных видео и прямых эфиров (Live).
     """
     # 1. Очистка URL
     url = url.strip(" \t\n\r*-_")
@@ -221,7 +219,7 @@ def download_external_video(url: str, target_path: str, rep) -> bool:
 
     # 2. Проверка FFmpeg
     if shutil.which("ffmpeg") is None:
-        rep.log("❌ ОШИБКА: FFmpeg не найден в системе. Скачивание видео невозможно.")
+        rep.log("❌ FFmpeg не найден. Установите FFmpeg для скачивания видео.")
         return False
 
     target = Path(target_path)
@@ -229,81 +227,68 @@ def download_external_video(url: str, target_path: str, rep) -> bool:
 
     with tempfile.TemporaryDirectory() as tmpdir:
         outtmpl = str(Path(tmpdir) / "video.%(ext)s")
-        info = None
 
-        # --- ПОПЫТКА 1: Высокое качество (до 1080p) ---
-        rep.log(f"🔍 Ищу видео: {url}")
-        opts_hq = {
+        # Настройки, дружелюбные к Live-трансляциям
+        ydl_opts = {
             "outtmpl": outtmpl,
-            "format": "bestvideo[height<=1080]+bestaudio/best[height<=1080]",
-            "merge_output_format": "mp4",
+            # Мягкий селектор: лучшее видео до 1080p + аудио, ИЛИ просто лучшее доступное (спасает для live)
+            "format": "bestvideo[height<=1080]+bestaudio/best",
+            "merge_output_format": "mp4",  # FFmpeg всё равно склеит итоговый файл в MP4
             "quiet": True,
-            "no_warnings": True,  # Скрываем технические варнинги, чтобы не пугать пользователя
+            "no_warnings": True,
             "noplaylist": True,
+            "hls_prefer_native": True,  # Помогает скачивать потоковые трансляции
         }
 
         try:
-            with YoutubeDL(opts_hq) as ydl:
+            rep.log(f"📥 Скачиваю YouTube: {url}")
+            with YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(url, download=True)
-        except Exception as e:
-            rep.log(f"⚠️ Высокое качество недоступно: {str(e)[:80]}...")
 
-        # --- ПОПЫТКА 2: Аварийный режим (360p-480p) ---
-        if not info:
-            rep.log("⚠️ Пробую скачать в базовом качестве (360p-480p)...")
-            opts_lq = {
-                "outtmpl": outtmpl,
-                "format": "best[height<=480]",
-                "merge_output_format": "mp4",
-                "quiet": True,
-                "no_warnings": True,
-                "noplaylist": True,
-            }
-            try:
-                with YoutubeDL(opts_lq) as ydl:
-                    info = ydl.extract_info(url, download=True)
-            except Exception as e:
-                rep.log(f"❌ Ошибка в базовом режиме: {str(e)[:80]}...")
+            if not info:
+                rep.log("❌ YouTube: Не удалось получить информацию о видео")
+                return False
 
-        # --- ПРОВЕРКА РЕЗУЛЬТАТА ---
-        if not info:
-            rep.log(
-                "❌ YouTube: Не удалось скачать видео ни в одном качестве. Пропуск."
-            )
+            # Ищем скачанный файл
+            downloaded = None
+            for name in os.listdir(tmpdir):
+                path = Path(tmpdir) / name
+                if path.is_file() and path.suffix.lower() in {
+                    ".mp4",
+                    ".mkv",
+                    ".webm",
+                    ".mov",
+                }:
+                    downloaded = path
+                    break
+
+            if not downloaded:
+                rep.log("❌ YouTube: Файл не найден после скачивания")
+                return False
+
+            # Отчет
+            actual_height = info.get("height", "???")
+            title = info.get("title", "video")
+            rep.log(f"✅ YouTube: '{title}' скачан в {actual_height}p")
+
+            # Перемещаем в целевую папку
+            final_path = target.with_suffix(".mp4")
+            shutil.move(str(downloaded), str(final_path))
+            return True
+
+        except Exception as error:
+            error_str = str(error)
+            # Специальное сообщение для Live-трансляций, чтобы пользователь понимал причину
+            if (
+                "Requested format is not available" in error_str
+                or "live" in url.lower()
+            ):
+                rep.log(
+                    f"⚠️ YouTube: Это прямой эфир (Live) или защищенный формат. YouTube не отдает файл для скачивания. Пропускаю (превью сохранено)."
+                )
+            else:
+                rep.log(f"❌ YouTube ошибка: {error_str[:100]}")
             return False
-
-        # Ищем скачанный файл во временной папке
-        downloaded = None
-        for name in os.listdir(tmpdir):
-            path = Path(tmpdir) / name
-            if path.is_file() and path.suffix.lower() in {
-                ".mp4",
-                ".mkv",
-                ".webm",
-                ".mov",
-            }:
-                downloaded = path
-                break
-
-        if not downloaded:
-            rep.log("❌ Файл не найден после скачивания (внутренняя ошибка yt-dlp).")
-            return False
-
-        # Финальный отчет
-        actual_height = info.get("height", "???")
-        title = info.get("title", "video")
-
-        if actual_height and actual_height >= 720:
-            rep.log(f"✅ YouTube: '{title}' успешно скачан в {actual_height}p")
-        else:
-            rep.log(
-                f"⚠️ YouTube: '{title}' скачан в {actual_height}p (максимум, что позволил YouTube)"
-            )
-
-        # Перемещаем в целевую папку
-        final_path = target.with_suffix(".mp4")
-        shutil.move(str(downloaded), str(final_path))
-        return True
 
 
 async def save_media(client, entity, opts, rep):
