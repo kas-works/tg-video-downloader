@@ -23,6 +23,15 @@ from core.meta import load_meta, save_meta
 from core.telegram import iter_posts, scan_size, step
 from core.utils import channel_folder, is_skipped, make_title
 
+
+def sanitize_filename(name: str) -> str:
+    """Очищает имя файла от запрещенных в Windows символов и обрезает длину."""
+    # Заменяем запрещенные символы на подчеркивание
+    clean_name = re.sub(r'[\\/*?:"<>|]', "_", name).strip()
+    # Обрезаем до 150 символов, чтобы избежать ошибки "Слишком длинный путь" в Windows
+    return clean_name[:150]
+
+
 MAX_RETRIES = 3
 
 # PowerShell-скрипт создаёт .lnk ярлыки списком (один запуск на весь канал)
@@ -207,37 +216,32 @@ def find_external_video_url_in_message(msg) -> str | None:
     return None
 
 
-def download_external_video(url: str, target_path: str, rep) -> bool:
+def download_external_video(url: str, output_dir: str, post_id: int, rep) -> str | None:
     """
     Скачивает видео с YouTube/VK.
-    Адаптировано для обычных видео и прямых эфиров (Live).
+    Возвращает имя сохраненного файла (например, '4334_Название_видео.mp4') или None при ошибке.
     """
-    # 1. Очистка URL
     url = url.strip(" \t\n\r*-_")
     if not url.startswith("http"):
         url = "https://" + url.lstrip("/")
 
-    # 2. Проверка FFmpeg
     if shutil.which("ffmpeg") is None:
         rep.log("❌ FFmpeg не найден. Установите FFmpeg для скачивания видео.")
-        return False
+        return None
 
-    target = Path(target_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    Path(output_dir).mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory() as tmpdir:
         outtmpl = str(Path(tmpdir) / "video.%(ext)s")
 
-        # Настройки, дружелюбные к Live-трансляциям
         ydl_opts = {
             "outtmpl": outtmpl,
-            # Мягкий селектор: лучшее видео до 1080p + аудио, ИЛИ просто лучшее доступное (спасает для live)
             "format": "bestvideo[height<=1080]+bestaudio/best",
-            "merge_output_format": "mp4",  # FFmpeg всё равно склеит итоговый файл в MP4
+            "merge_output_format": "mp4",
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
-            "hls_prefer_native": True,  # Помогает скачивать потоковые трансляции
+            "hls_prefer_native": True,
         }
 
         try:
@@ -247,9 +251,8 @@ def download_external_video(url: str, target_path: str, rep) -> bool:
 
             if not info:
                 rep.log("❌ YouTube: Не удалось получить информацию о видео")
-                return False
+                return None
 
-            # Ищем скачанный файл
             downloaded = None
             for name in os.listdir(tmpdir):
                 path = Path(tmpdir) / name
@@ -264,31 +267,35 @@ def download_external_video(url: str, target_path: str, rep) -> bool:
 
             if not downloaded:
                 rep.log("❌ YouTube: Файл не найден после скачивания")
-                return False
+                return None
 
-            # Отчет
-            actual_height = info.get("height", "???")
-            title = info.get("title", "video")
-            rep.log(f"✅ YouTube: '{title}' скачан в {actual_height}p")
+            # ФОРМИРУЕМ ПРАВИЛЬНОЕ ИМЯ ФАЙЛА
+            yt_title = info.get("title", "video")
+            safe_title = sanitize_filename(yt_title)
+            final_filename = f"{post_id}_{safe_title}.mp4"
+            final_path = Path(output_dir) / final_filename
 
-            # Перемещаем в целевую папку
-            final_path = target.with_suffix(".mp4")
+            # Перемещаем файл с новым именем
             shutil.move(str(downloaded), str(final_path))
-            return True
+
+            actual_height = info.get("height", "???")
+            rep.log(f"✅ YouTube: '{yt_title}' скачан в {actual_height}p")
+            rep.log(f"💾 Сохранен как: {final_filename}")
+
+            return final_filename
 
         except Exception as error:
             error_str = str(error)
-            # Специальное сообщение для Live-трансляций, чтобы пользователь понимал причину
             if (
                 "Requested format is not available" in error_str
                 or "live" in url.lower()
             ):
                 rep.log(
-                    f"⚠️ YouTube: Это прямой эфир (Live) или защищенный формат. YouTube не отдает файл для скачивания. Пропускаю (превью сохранено)."
+                    f"⚠️ YouTube: Прямой эфир или защищенный формат. Пропускаю (превью сохранено)."
                 )
             else:
                 rep.log(f"❌ YouTube ошибка: {error_str[:100]}")
-            return False
+            return None
 
 
 async def save_media(client, entity, opts, rep):
@@ -420,40 +427,45 @@ async def save_media(client, entity, opts, rep):
 
             # Скачивание внешнего видео (YouTube / VK)
             if external_video and external_url and not opts.dry_run:
-                video_path = join(root, VIDEO_DIR, f"{post_id}_ext.mp4")
-                if exists(video_path):
-                    stats["skipped"] += 1
-                else:
-                    rep.log(f"Скачиваю внешнее видео: {external_url}")
-                    ok = await to_thread(
-                        download_external_video, external_url, video_path, rep
+                video_output_dir = join(root, VIDEO_DIR)
+                rep.log(f"Скачиваю внешнее видео: {external_url}")
+
+                # Вызываем функцию и получаем реальное имя файла
+                actual_filename = await to_thread(
+                    download_external_video,
+                    external_url,
+                    video_output_dir,
+                    post_id,
+                    rep,
+                )
+
+                if actual_filename:
+                    stats["files"] += 1
+                    stats["posts"] += 1
+                    opts.fresh.add(post_id)
+
+                    # Обновляем meta
+                    source = post or group[0]
+                    meta.setdefault(str(post_id), {}).update(
+                        {
+                            "date": source.date.replace(tzinfo=None).isoformat(
+                                timespec="minutes"
+                            ),
+                            "views": source.views or 0,
+                            "title": make_title(post) if post else "",
+                        }
                     )
-                    if ok:
-                        stats["files"] += 1
-                        stats["posts"] += 1
-                        opts.fresh.add(post_id)  # ← ДОБАВЛЕНО
-                        # Обновляем meta
-                        source = post or group[0]
-                        meta.setdefault(str(post_id), {}).update(
-                            {
-                                "date": source.date.replace(tzinfo=None).isoformat(
-                                    timespec="minutes"
-                                ),
-                                "views": source.views or 0,
-                                "title": make_title(post) if post else "",
-                            }
-                        )
-                        # Добавляем в ярлыки
-                        if exists(video_path):
-                            post_dir = join(root, POSTS_DIR, str(post_id))
-                            makedirs(post_dir, exist_ok=True)
-                            link = link_path(post_dir, video_path)
-                            if not exists(link):
-                                pending_links.append(
-                                    (abspath(link), abspath(video_path))
-                                )
-                    else:
-                        stats["failed"] += 1
+
+                    # Создаем ярлык для Навигатора!
+                    video_path = join(video_output_dir, actual_filename)
+                    if exists(video_path):
+                        post_dir = join(root, POSTS_DIR, str(post_id))
+                        makedirs(post_dir, exist_ok=True)
+                        link = link_path(post_dir, video_path)
+                        if not exists(link):
+                            pending_links.append((abspath(link), abspath(video_path)))
+                else:
+                    stats["failed"] += 1
 
             for msg, path in targets:
                 if exists(path):  # уже скачано раньше
