@@ -54,6 +54,7 @@ class TelegramWorker(QObject):
     counts_failed = Signal(object)
     download_progress = Signal(int, int, str)  # сделано, всего, текст
     download_log = Signal(str)
+    youtube_progress = Signal(int, int, str)  # <-- ДОБАВЛЕНО: прогресс YouTube
     download_finished = Signal(
         str, bool, object
     )  # статус (done/cancelled/error), пробный режим, результат
@@ -81,6 +82,10 @@ class TelegramWorker(QObject):
         future = run_coroutine_threadsafe(coro, self._loop)
         future.add_done_callback(self._on_done)
         return future
+
+    def _emit_youtube_progress(self, percent, total, text):
+        """Отправляет прогресс YouTube в UI."""
+        self.youtube_progress.emit(percent, total, text)
 
     def _on_done(self, future):
         if future.cancelled():
@@ -243,7 +248,11 @@ class TelegramWorker(QObject):
         self._last_progress = 0.0
         rep = Reporter(on_progress=self._emit_progress, on_log=self.download_log.emit)
         self._dl_rep = rep
-        self._submit(self._download(channel_id, opts, rep))
+
+        # Создаем отдельный reporter для YouTube прогресса
+        yt_rep = Reporter(on_progress=self._emit_youtube_progress)
+
+        self._submit(self._download(channel_id, opts, rep, yt_rep))
 
     def stop_download(self):
         if self._dl_rep:
@@ -255,21 +264,42 @@ class TelegramWorker(QObject):
             self._last_progress = now
             self.download_progress.emit(done, total, text)
 
-    async def _download(self, channel_id, opts, rep):
+    async def _download(self, channel_id, opts, rep, yt_rep):
         try:
             entity = await self._client.get_entity(channel_id)
-            result = await download_channel(self._client, entity, opts, rep)
+            result = await download_channel(self._client, entity, opts, rep, yt_rep)
             self.download_finished.emit("done", opts.dry_run, result)
         except Cancelled:
             self.download_finished.emit("cancelled", opts.dry_run, None)
         except Exception as error:
-            print_exc()  # ← ДОБАВЛЕНО: полный стек в консоль, GUI показывает только текст
+            print_exc()
             self.download_finished.emit("error", opts.dry_run, describe(error))
 
     # ---------- выход и закрытие ----------
 
     def logout(self):
         self._submit(self._logout())
+
+    def logout_sync(self, timeout=5.0):
+        """Синхронно (с ожиданием) завершает сессию на сервере Telegram.
+        Блокирует вызывающий поток до завершения или таймаута.
+        Используется при отмене создания профиля для гарантированного удаления устройства."""
+
+        async def _do_force_logout():
+            try:
+                if self._client and await self._client.is_user_authorized():
+                    await self._client.log_out()
+            except Exception:
+                pass  # Игнорируем ошибки при форсированном выходе, главное попытаться
+            finally:
+                await self._close_client()
+
+        # Запускаем корутину в потоке Telegram и ЖДЁМ её завершения
+        future = run_coroutine_threadsafe(_do_force_logout(), self._loop)
+        try:
+            future.result(timeout=timeout)
+        except Exception as e:
+            print(f"Предупреждение при синхронном выходе: {e}")
 
     async def _logout(self):
         try:

@@ -1,3 +1,4 @@
+import asyncio
 from asyncio import to_thread
 
 from core.common import DateRange
@@ -18,7 +19,7 @@ def scope_label(limit):
     return "все посты"
 
 
-async def download_channel(client, entity, opts, rep):
+async def download_channel(client, entity, opts, rep, yt_rep=None):
     """Полный цикл для одного канала: проверка → скачивание → навигатор → уведомление."""
     from os.path import isdir, join
 
@@ -76,52 +77,50 @@ async def download_channel(client, entity, opts, rep):
         notify_start(title)  # новый канал или не удалось посчитать
 
     # ----- 3. Обычное скачивание -----
-    if not opts.dry_run:
-        rep.log("Строю навигатор...")
-        try:
-            from core.common import DateRange
-
-            # Если задан период дат, передаем его целиком.
-            # Навигатор сам проверит даты и выделит все подходящие посты (даже старые).
-            # Если задано "последние N", передаем только реально скачанные (fresh).
-            if isinstance(opts.limit, DateRange):
-                await to_thread(
-                    build_navigator,
-                    root,
-                    rep,
-                    opts.timezone,
-                    selected=None,
-                    date_range=opts.limit,
-                )
-            else:
-                await to_thread(
-                    build_navigator,
-                    root,
-                    rep,
-                    opts.timezone,
-                    selected=opts.fresh if opts.fresh else None,
-                    date_range=None,
-                )
-        except PermissionError:
-            rep.log(
-                "Не удалось записать 0_navigator.xlsx: закройте его в Excel и повторите."
-            )
-
     if opts.texts:
         rep.log("Сохраняю тексты постов...")
         result["texts"] = await save_posts(client, entity, opts, rep)
         rep.check()
 
     if opts.photos or opts.videos:
-        rep.log("Скачиваю медиа...")
-        result["media"] = await save_media(client, entity, opts, rep)
+        rep.log("Этап 1: Скачиваю медиа из Telegram (фото и видео)...")
+        # save_media теперь возвращает кортеж: (статистика, список отложенных YouTube задач)
+        result["media"] = await save_media(client, entity, opts, rep, yt_rep)
         rep.check()
 
+    # ----- 3.6. Финальная проверка и очистка битых файлов -----
     if not opts.dry_run:
-        rep.log("Строю навигатор...")
+        rep.log("Проверяю целостность всех скачанных файлов...")
+        from core.media import verify_and_cleanup_media
+
+        cleanup_stats = await to_thread(verify_and_cleanup_media, root, rep)
+
+        if cleanup_stats["invalid"] > 0:
+            rep.log(
+                f"🧹 Удалено битых файлов: {cleanup_stats['invalid']} из {cleanup_stats['checked']}"
+            )
+
+            # Если были удалены файлы, перестраиваем навигатор
+            if cleanup_stats["removed"]:
+                rep.log("Перестраиваю навигатор без удаленных файлов...")
+                try:
+                    from core.common import DateRange
+
+                    if isinstance(opts.limit, DateRange):
+                        selected = opts.touched if opts.touched else None
+                    else:
+                        selected = opts.fresh if opts.fresh else None
+
+                    await to_thread(build_navigator, root, rep, opts.timezone, selected)
+                except PermissionError:
+                    rep.log("Не удалось перестроить навигатор: закройте его в Excel.")
+        else:
+            rep.log(f"✅ Все файлы целы ({cleanup_stats['checked']} проверено)")
+
+    # ----- 4. Построение финального навигатора -----
+    if not opts.dry_run:
+        rep.log("Строю финальный навигатор (с учетом всех скачанных медиа)...")
         try:
-            # Если был задан период дат, выделяем все посты, попавшие в этот период.
-            # Если было задано "последние N", выделяем только те, что реально скачались.
             from core.common import DateRange
 
             if isinstance(opts.limit, DateRange):
@@ -134,18 +133,3 @@ async def download_channel(client, entity, opts, rep):
             rep.log(
                 "Не удалось записать 0_navigator.xlsx: закройте его в Excel и повторите."
             )
-
-    # ----- 4. Финальное уведомление -----
-    downloaded = len(getattr(opts, "fresh", set()))
-    nav_path = join(root, NAV_NAME)
-
-    notify_finished(
-        title,
-        root,
-        entity.id,
-        downloaded=downloaded,
-        navigator_path=nav_path,
-    )
-
-    rep.log("Готово.")
-    return result

@@ -7,7 +7,7 @@ from subprocess import run as run_process
 from sys import platform
 from tempfile import TemporaryDirectory
 
-from dotenv import load_dotenv, find_dotenv
+from dotenv import find_dotenv, load_dotenv
 from telethon import TelegramClient
 from telethon.errors import FloodWaitError
 
@@ -21,14 +21,18 @@ RAW_CHANNELS = getenv("TG_CHANNEL")
 
 PHOTO_DIR = "0_фото"
 VIDEO_DIR = "0_видео"
-POSTS_DIR = "0_посты"    # папка с отдельной папкой на каждый пост
+POSTS_DIR = "0_посты"  # папка с отдельной папкой на каждый пост
 META_NAME = "0_meta.json"  # дата, просмотры и заголовок каждого поста с медиа
 
-LIMIT = 7             # None: все посты; число, например 7: только последние 7 постов (для теста)
-DRY_RUN = False          # True: ничего не скачивать, только показать сколько файлов и места нужно
-ONLY_WITH_TEXT = False   # False: все фото и видео канала; True: только у постов с текстом
-LOGOUT_AFTER = False     # True: после скачивания выйти из аккаунта (сессия удалится)
-MAX_RETRIES = 3          # сколько раз повторять скачивание при паузе от Telegram
+LIMIT = 7  # None: все посты; число, например 7: только последние 7 постов (для теста)
+DRY_RUN = (
+    False  # True: ничего не скачивать, только показать сколько файлов и места нужно
+)
+ONLY_WITH_TEXT = (
+    False  # False: все фото и видео канала; True: только у постов с текстом
+)
+LOGOUT_AFTER = False  # True: после скачивания выйти из аккаунта (сессия удалится)
+MAX_RETRIES = 3  # сколько раз повторять скачивание при паузе от Telegram
 BAR_WIDTH = 25
 
 if not RAW_CHANNELS:
@@ -104,18 +108,32 @@ def create_shortcuts(pairs):
         ps_path = join(tmp, "make_links.ps1")
         with open(json_path, "w", encoding="utf-8") as f:
             # ensure_ascii=True: кириллица и спецсимволы пишутся как \uXXXX, без проблем с кодировкой
-            dump([{"link": link, "target": target} for link, target in pairs], f, ensure_ascii=True)
+            dump(
+                [{"link": link, "target": target} for link, target in pairs],
+                f,
+                ensure_ascii=True,
+            )
         with open(ps_path, "w", encoding="utf-8") as f:
             f.write(PS_SCRIPT)
 
         result = run_process(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps_path, json_path],
+            [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                ps_path,
+                json_path,
+            ],
             capture_output=True,
             text=True,
         )
 
     if result.returncode != 0:
-        print(f"Ярлыки созданы с ошибкой: {result.stderr.strip() or result.stdout.strip()}")
+        print(
+            f"Ярлыки созданы с ошибкой: {result.stderr.strip() or result.stdout.strip()}"
+        )
 
 
 def load_meta(path):
@@ -142,9 +160,11 @@ def draw_status(done, total, files, size, extra="", unit="сообщений"):
     ratio = min(done / total, 1) if total else 0
     filled = round(BAR_WIDTH * ratio)
     bar = "█" * filled + "░" * (BAR_WIDTH - filled)
-    gigabytes = size / 1024 ** 3
-    line = (f"[{bar}] {ratio * 100:3.0f}% | {unit} {done}/{total} "
-            f"| файлов {files} | {gigabytes:.2f} ГБ {extra}")
+    gigabytes = size / 1024**3
+    line = (
+        f"[{bar}] {ratio * 100:3.0f}% | {unit} {done}/{total} "
+        f"| файлов {files} | {gigabytes:.2f} ГБ {extra}"
+    )
     print(f"\r{line}".ljust(115), end="", flush=True)
 
 
@@ -190,11 +210,20 @@ async def save_channel_media(client, entity):
     total_count = LIMIT if LIMIT else total_messages
     unit = "постов" if LIMIT else "сообщений"
 
-    stats = {"posts": 0, "files": 0, "skipped": 0, "failed": 0, "bytes": 0, "scanned": 0}
+    stats = {
+        "posts": 0,
+        "files": 0,
+        "skipped": 0,
+        "failed": 0,
+        "bytes": 0,
+        "scanned": 0,
+    }
     pending_links = []  # ярлыки, которые нужно создать
 
     def status(extra=""):
-        draw_status(stats["scanned"], total_count, stats["files"], stats["bytes"], extra, unit)
+        draw_status(
+            stats["scanned"], total_count, stats["files"], stats["bytes"], extra, unit
+        )
 
     print(f"[{title}] {unit} для обработки: {total_count}")
     status()
@@ -204,7 +233,9 @@ async def save_channel_media(client, entity):
             stats["scanned"] += 1 if LIMIT else len(group)
             group.sort(key=lambda m: m.id)
 
-            if any(is_skipped(m) for m in group):  # сообщения про авторские права игнорируем
+            if any(
+                is_skipped(m) for m in group
+            ):  # сообщения про авторские права игнорируем
                 status()
                 continue
 
@@ -217,16 +248,22 @@ async def save_channel_media(client, entity):
             photos = [m for m in group if m.photo]
             videos = [m for m in group if m.video]
             targets = (
-                build_targets(root, PHOTO_DIR, post_id, photos, ".jpg")
-                + build_targets(root, VIDEO_DIR, post_id, videos, ".mp4")
-            ) if (photos or videos) else []
+                (
+                    build_targets(root, PHOTO_DIR, post_id, photos, ".jpg")
+                    + build_targets(root, VIDEO_DIR, post_id, videos, ".mp4")
+                )
+                if (photos or videos)
+                else []
+            )
 
             if targets:
                 stats["posts"] += 1
                 # дата, просмотры и заголовок поста (у поста без подписи заголовок пустой)
                 source = post or group[0]
                 meta[str(post_id)] = {
-                    "date": source.date.replace(tzinfo=None).isoformat(timespec="minutes"),
+                    "date": source.date.replace(tzinfo=None).isoformat(
+                        timespec="minutes"
+                    ),
                     "views": source.views or 0,
                     "title": make_title(post) if post else "",
                 }
@@ -244,7 +281,9 @@ async def save_channel_media(client, entity):
 
                 label = f"пост {post_id}: {relpath(path, root)}"
                 ok = await download_file(
-                    msg, path, lambda percent, label=label: status(f"| {label} {percent}%")
+                    msg,
+                    path,
+                    lambda percent, label=label: status(f"| {label} {percent}%"),
                 )
                 if ok:
                     stats["files"] += 1
@@ -281,14 +320,18 @@ async def save_channel_media(client, entity):
         print(f"[{title}] создаю ярлыки: {len(pending_links)}...")
         create_shortcuts(pending_links)
 
-    total = f"{stats['bytes'] / 1024 ** 3:.2f} ГБ"
+    total = f"{stats['bytes'] / 1024**3:.2f} ГБ"
     if DRY_RUN:
-        print(f"[{title}] пробный режим: постов с медиа {stats['posts']}, "
-              f"к скачиванию {stats['files']} файлов (~{total}), уже есть {stats['skipped']}")
+        print(
+            f"[{title}] пробный режим: постов с медиа {stats['posts']}, "
+            f"к скачиванию {stats['files']} файлов (~{total}), уже есть {stats['skipped']}"
+        )
     else:
-        print(f"[{title}] готово: постов с медиа {stats['posts']}, скачано {stats['files']} ({total}), "
-              f"пропущено (уже есть) {stats['skipped']}, ошибок {stats['failed']}, "
-              f"ярлыков {len(pending_links)}, в {META_NAME} записей {len(meta)}")
+        print(
+            f"[{title}] готово: постов с медиа {stats['posts']}, скачано {stats['files']} ({total}), "
+            f"пропущено (уже есть) {stats['skipped']}, ошибок {stats['failed']}, "
+            f"ярлыков {len(pending_links)}, в {META_NAME} записей {len(meta)}"
+        )
 
 
 async def main(client):
@@ -308,7 +351,9 @@ async def main(client):
             try:
                 entity = await client.get_entity(parse_channel(raw))
             except ValueError:
-                print(f"Канал {raw.strip()} не найден: проверьте ID и что аккаунт подписан на канал.")
+                print(
+                    f"Канал {raw.strip()} не найден: проверьте ID и что аккаунт подписан на канал."
+                )
                 continue
             await save_channel_media(client, entity)
 

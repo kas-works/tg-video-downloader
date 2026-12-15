@@ -1,4 +1,5 @@
 import os
+import random
 import re
 import shutil
 import tempfile
@@ -13,9 +14,9 @@ from subprocess import run as run_process
 from sys import platform
 from tempfile import TemporaryDirectory
 
+from PIL import Image
 from telethon.errors import FloodWaitError
 from telethon.tl.types import MessageEntityTextUrl, MessageEntityUrl
-from yt_dlp import YoutubeDL
 
 from core.common import Cancelled
 from core.layout import META_NAME, PHOTO_DIR, POSTS_DIR, TEXTS_DIR, VIDEO_DIR
@@ -26,15 +27,110 @@ from core.utils import channel_folder, is_skipped, make_title
 
 def sanitize_filename(name: str) -> str:
     """Очищает имя файла от запрещенных в Windows символов и обрезает длину."""
-    # Заменяем запрещенные символы на подчеркивание
     clean_name = re.sub(r'[\\/*?:"<>|]', "_", name).strip()
-    # Обрезаем до 150 символов, чтобы избежать ошибки "Слишком длинный путь" в Windows
     return clean_name[:150]
+
+
+def is_valid_media_file(file_path: str) -> bool:
+    """
+    Проверяет валидность медиафайла через магические байты и Pillow.
+    Возвращает True, если файл корректный и НЕ является гифкой.
+    """
+    try:
+        if not exists(file_path):
+            return False
+
+        file_size = os.path.getsize(file_path)
+        if file_size < 1024:
+            return False
+
+        # Сначала проверяем через Pillow (для изображений)
+        ext = os.path.splitext(file_path)[1].lower()
+        if ext in (".jpg", ".jpeg", ".png", ".gif", ".webp"):
+            try:
+                from PIL import Image
+
+                with Image.open(file_path) as img:
+                    # Проверяем, не является ли это анимированным GIF
+                    if hasattr(img, "is_animated") and img.is_animated:
+                        return False  # Анимированные GIF не пропускаем
+
+                    img.verify()
+                with Image.open(file_path) as img:
+                    img.load()
+                return True
+            except Exception:
+                return False
+
+        # Для видео проверяем магические байты
+        with open(file_path, "rb") as f:
+            header = f.read(16)
+
+            if len(header) < 8:
+                return False
+
+            # JPEG
+            if header.startswith(b"\xff\xd8\xff"):
+                return True
+
+            # PNG
+            if header.startswith(b"\x89PNG"):
+                return True
+
+            # GIF - НЕ ПРОПУСКАЕМ
+            if header.startswith(b"GIF8"):
+                return False
+
+            # MP4/MOV
+            if len(header) >= 8 and header[4:8] == b"ftyp":
+                return True
+
+            # WebM/MKV
+            if header.startswith(b"\x1a\x45\xdf\xa3"):
+                return True
+
+            # AVI
+            if header.startswith(b"RIFF") and header[8:12] == b"AVI ":
+                return True
+
+            return False
+
+    except Exception:
+        return False
+
+
+def clean_url(url: str) -> str:
+    """
+    Очищает URL от Markdown-символов (*, ~, `) и эмодзи.
+    Underscore (_) НЕ удаляется — он валиден в URL (например, в ID YouTube)!
+    Возвращает чистый URL или пустую строку.
+    """
+    if not url:
+        return ""
+
+    url = re.sub(r"[*~`]", "", url)
+
+    url = re.sub(
+        r"[\U0001F600-\U0001F64F\U0001F300-\U0001F5FF\U0001F680-\U0001F6FF"
+        r"\U0001F1E0-\U0001F1FF\U00002702-\U000027B0\U000024C2-\U0001F251]",
+        "",
+        url,
+    )
+
+    url = url.strip()
+
+    if not url.startswith("http://") and not url.startswith("https://"):
+        match = re.search(r"(https?://\S+)", url)
+        if match:
+            url = match.group(1)
+        else:
+            return ""
+
+    return url
 
 
 MAX_RETRIES = 3
 
-# PowerShell-скрипт создаёт .lnk ярлыки списком (один запуск на весь канал)
 PS_SCRIPT = """
 $items = Get-Content -Raw -LiteralPath $args[0] | ConvertFrom-Json
 $shell = New-Object -ComObject WScript.Shell
@@ -49,6 +145,35 @@ foreach ($item in $items) {
 
 def file_ext(msg, default):
     return (msg.file.ext if msg.file and msg.file.ext else None) or default
+
+
+def is_gif(msg) -> bool:
+    """
+    Проверяет, является ли сообщение гифкой.
+    Telegram часто помечает гифки как видео, но MIME-тип у них image/gif.
+    """
+    # Проверяем MIME-тип
+    if hasattr(msg, "mime_type") and msg.mime_type:
+        if msg.mime_type == "image/gif":
+            return True
+
+    # Проверяем расширение файла
+    if hasattr(msg, "file") and msg.file:
+        ext = msg.file.ext.lower() if msg.file.ext else ""
+        if ext == ".gif":
+            return True
+
+    # Проверяем атрибут animated (для анимированных стикеров)
+    if hasattr(msg, "video") and msg.video:
+        if getattr(msg.video, "animated", False):
+            return True
+
+    # Проверяем документ
+    if hasattr(msg, "document") and msg.document:
+        if hasattr(msg.document, "mime_type") and msg.document.mime_type == "image/gif":
+            return True
+
+    return False
 
 
 def build_targets(root, kind_dir, post_id, items, default_ext):
@@ -85,7 +210,6 @@ def create_shortcuts(pairs):
         json_path = join(tmp, "links.json")
         ps_path = join(tmp, "make_links.ps1")
         with open(json_path, "w", encoding="utf-8") as f:
-            # ensure_ascii=True: кириллица пишется как \uXXXX, без проблем с кодировкой
             dump(
                 [{"link": link, "target": target} for link, target in pairs],
                 f,
@@ -137,6 +261,16 @@ async def download_file(msg, target, rep, on_percent):
             remove(tmp)
         try:
             await msg.download_media(file=tmp, progress_callback=callback)
+
+            # Проверяем валидность файла перед переименованием
+            if not is_valid_media_file(tmp):
+                rep.log(
+                    f"⚠️ Файл поврежден или имеет неподдерживаемый формат: {relpath(target)}"
+                )
+                if exists(tmp):
+                    remove(tmp)
+                return False
+
             replace_file(tmp, target)
             return True
         except Cancelled:
@@ -151,38 +285,54 @@ async def download_file(msg, target, rep, on_percent):
             break
 
     if exists(tmp):
-        remove(tmp)  # неполный файл не оставляем
+        remove(tmp)
     return False
+
+
+def _strip_markdown(text: str) -> str:
+    """Удаляет Markdown-разметку (*, _, ~, `) из текста, сохраняя содержимое."""
+    if not text:
+        return ""
+    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+    text = re.sub(r"\*(.+?)\*", r"\1", text)
+    text = re.sub(r"__(.+?)__", r"\1", text)
+    text = re.sub(r"_(.+?)_", r"\1", text)
+    text = re.sub(r"~~(.+?)~~", r"\1", text)
+    text = re.sub(r"`(.+?)`", r"\1", text)
+    text = re.sub(r"[*_~`]", "", text)
+    return text
 
 
 def find_external_video_url_in_message(msg) -> str | None:
     """
     Ищет ссылку на YouTube или VK в сообщении.
+    Возвращает чистый URL без эмодзи и форматирования.
     """
     if not msg:
         return None
 
-    # Проверяем открытый текст
-    if msg.text:
-        # Простая регулярка для YouTube
-        match = re.search(
-            r"(https?://(?:www\.)?(?:youtube\.com/watch\?v=|youtu\.be/|youtube\.com/shorts/|youtube\.com/live/)[\w\-]+)",
-            msg.text,
-            re.IGNORECASE,
-        )
-        if match:
-            return match.group(1)
+    raw_text = getattr(msg, "raw_text", None) or msg.text or ""
 
-        # Простая регулярка для VK
-        match = re.search(
-            r"(https?://(?:www\.)?vk\.com/(?:video|clip)[\w\-\?\=\&]+)",
-            msg.text,
-            re.IGNORECASE,
-        )
-        if match:
-            return match.group(1)
+    match = re.search(
+        r"(https?://(?:www\.)?(?:youtube\.com/(?:watch\?v=|shorts/|live/)|youtu\.be/)[\w\-*~`]+(?:\?[^\s]*)?)",
+        raw_text,
+        re.IGNORECASE,
+    )
+    if match:
+        url = clean_url(match.group(1))
+        if url:
+            return url
 
-    # Проверяем сущности (скрытые ссылки)
+    match = re.search(
+        r"(https?://(?:www\.)?vk\.com/(?:video|clip)[\w\-\*\_~`\?\=\&]+)",
+        raw_text,
+        re.IGNORECASE,
+    )
+    if match:
+        url = clean_url(match.group(1))
+        if url:
+            return url
+
     if hasattr(msg, "entities") and msg.entities:
         for entity in msg.entities:
             url = None
@@ -191,114 +341,121 @@ def find_external_video_url_in_message(msg) -> str | None:
             elif isinstance(entity, MessageEntityUrl) and msg.text:
                 url = msg.text[entity.offset : entity.offset + entity.length]
 
-            if url and (
-                "youtube.com" in url
-                or "youtu.be" in url
-                or "vk.com/video" in url
-                or "vk.com/clip" in url
-            ):
-                return url
+            if url:
+                url = clean_url(url)
+                if url and _is_video_url(url):
+                    return url
 
-    # Проверяем web-превью
     webpage = getattr(msg, "web_preview", None) or getattr(
         getattr(msg, "media", None), "webpage", None
     )
     if webpage and getattr(webpage, "url", None):
-        url = webpage.url
-        if (
-            "youtube.com" in url
-            or "youtu.be" in url
-            or "vk.com/video" in url
-            or "vk.com/clip" in url
-        ):
+        url = clean_url(webpage.url)
+        if url and _is_video_url(url):
             return url
 
     return None
 
 
-def download_external_video(url: str, output_dir: str, post_id: int, rep) -> str | None:
-    """
-    Скачивает видео с YouTube/VK.
-    Возвращает имя сохраненного файла (например, '4334_Название_видео.mp4') или None при ошибке.
-    """
-    url = url.strip(" \t\n\r*-_")
-    if not url.startswith("http"):
-        url = "https://" + url.lstrip("/")
+def _is_video_url(url: str) -> bool:
+    """Проверяет, является ли URL ссылкой на YouTube или VK Video."""
+    return (
+        "youtube.com" in url
+        or "youtu.be" in url
+        or "vk.com/video" in url
+        or "vk.com/clip" in url
+    )
 
-    if shutil.which("ffmpeg") is None:
-        rep.log("❌ FFmpeg не найден. Установите FFmpeg для скачивания видео.")
+
+def download_external_video(
+    url: str, output_dir: str, post_id: int, rep, yt_rep=None, skip_live: bool = True
+) -> tuple[str, str] | None:
+    """
+    Скачивает видео с YouTube/VK через yt-dlp.exe.
+    skip_live=True — пропускать live-стримы (по умолчанию).
+    """
+    from core.ytdlp_manager import (
+        download_video,
+        is_video_too_long,
+        is_ytdlp_installed,
+        update_ytdlp,
+    )
+
+    url = clean_url(url)
+    if not url:
+        rep.log("❌ YouTube: Неверный URL")
         return None
+
+    if not is_ytdlp_installed():
+        rep.log("⚠️ yt-dlp не установлен. Скачиваю...")
+        success = update_ytdlp(lambda percent, msg: rep.log(msg))
+        if not success:
+            rep.log("❌ Не удалось установить yt-dlp. Пропускаю видео.")
+            return None
 
     Path(output_dir).mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        outtmpl = str(Path(tmpdir) / "video.%(ext)s")
+    # Проверяем длительность видео перед скачиванием
+    is_long, reason = is_video_too_long(url, max_duration_seconds=1800)  # 30 минут
 
-        ydl_opts = {
-            "outtmpl": outtmpl,
-            "format": "bestvideo[height<=1080]+bestaudio/best",
-            "merge_output_format": "mp4",
-            "quiet": True,
-            "no_warnings": True,
-            "noplaylist": True,
-            "hls_prefer_native": True,
-        }
+    if is_long:
+        rep.log(f"⚠️ YouTube: Пропускаю {reason}: {url}")
+        return None
 
-        try:
-            rep.log(f"📥 Скачиваю YouTube: {url}")
-            with YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=True)
+    def progress_callback(percent, total, text):
+        if yt_rep and hasattr(yt_rep, "on_progress"):
+            yt_rep.on_progress(percent, total, text)
 
-            if not info:
-                rep.log("❌ YouTube: Не удалось получить информацию о видео")
-                return None
+    def timeout_callback(seconds_remaining):
+        minutes = seconds_remaining // 60
+        secs = seconds_remaining % 60
+        rep.log(f"⏳ YouTube: ожидание ответа... осталось {minutes}:{secs:02d}")
 
-            downloaded = None
-            for name in os.listdir(tmpdir):
-                path = Path(tmpdir) / name
-                if path.is_file() and path.suffix.lower() in {
-                    ".mp4",
-                    ".mkv",
-                    ".webm",
-                    ".mov",
-                }:
-                    downloaded = path
-                    break
+    rep.log(f"📥 Скачиваю YouTube: {url}")
 
-            if not downloaded:
-                rep.log("❌ YouTube: Файл не найден после скачивания")
-                return None
+    result = download_video(
+        url,
+        output_dir,
+        post_id,
+        progress_callback,
+        timeout_callback,
+        skip_live=skip_live,
+    )
 
-            # ФОРМИРУЕМ ПРАВИЛЬНОЕ ИМЯ ФАЙЛА
-            yt_title = info.get("title", "video")
-            safe_title = sanitize_filename(yt_title)
-            final_filename = f"{post_id}_{safe_title}.mp4"
-            final_path = Path(output_dir) / final_filename
+    if result[0] is None:
+        error_msg = result[1] or "Неизвестная ошибка"
 
-            # Перемещаем файл с новым именем
-            shutil.move(str(downloaded), str(final_path))
+        if "Live-стрим пропущен" in error_msg:
+            rep.log("⚠️ YouTube: Live-стрим пропущен")
+        elif "403" in error_msg or "Forbidden" in error_msg:
+            rep.log(
+                "⚠️ YouTube: Доступ запрещен (403). Видео может быть приватным или удаленным."
+            )
+        elif "404" in error_msg or "Not Found" in error_msg:
+            rep.log("⚠️ YouTube: Видео не найдено (404). Возможно, оно удалено.")
+        elif "Unsupported URL" in error_msg:
+            rep.log(f"⚠️ YouTube: Ссылка не поддерживается: {url}")
+        elif "private" in error_msg.lower() or "sign in" in error_msg.lower():
+            rep.log("⚠️ YouTube: Видео приватное или требует авторизации.")
+        elif "region" in error_msg.lower() or "blocked" in error_msg.lower():
+            rep.log("⚠️ YouTube: Видео недоступно в вашем регионе.")
+        elif "Превышено время ожидания" in error_msg:
+            rep.log(
+                "⚠️ YouTube: Превышено время ожидания. Видео слишком длинное или недоступно."
+            )
+        else:
+            rep.log(f"❌ YouTube ошибка: {error_msg[:150]}")
 
-            actual_height = info.get("height", "???")
-            rep.log(f"✅ YouTube: '{yt_title}' скачан в {actual_height}p")
-            rep.log(f"💾 Сохранен как: {final_filename}")
+        return None
 
-            return final_filename
+    final_path, navigator_title = result
+    rep.log(f"✅ YouTube: '{navigator_title}' скачан")
+    rep.log(f"💾 Сохранен как: {Path(final_path).name}")
 
-        except Exception as error:
-            error_str = str(error)
-            if (
-                "Requested format is not available" in error_str
-                or "live" in url.lower()
-            ):
-                rep.log(
-                    f"⚠️ YouTube: Прямой эфир или защищенный формат. Пропускаю (превью сохранено)."
-                )
-            else:
-                rep.log(f"❌ YouTube ошибка: {error_str[:100]}")
-            return None
+    return final_path, navigator_title
 
 
-async def save_media(client, entity, opts, rep):
+async def save_media(client, entity, opts, rep, yt_rep=None):
     """Фото и видео в 0_фото / 0_видео, папки постов с ярлыками, данные постов в 0_meta.json."""
     root = channel_folder(opts.out_dir, entity)
     if not opts.dry_run:
@@ -331,9 +488,7 @@ async def save_media(client, entity, opts, rep):
             stats["scanned"] += step(group, opts.limit)
             group.sort(key=lambda m: m.id)
 
-            if any(
-                is_skipped(m) for m in group
-            ):  # сообщения про авторские права игнорируем
+            if any(is_skipped(m) for m in group):
                 report()
                 continue
 
@@ -342,70 +497,38 @@ async def save_media(client, entity, opts, rep):
                 report()
                 continue
             post_id = post.id if post else group[0].id
-            opts.touched.add(post_id)  # ← ДОБАВЛЕНО: пост попал в выборку запуска
+            opts.touched.add(post_id)
 
-            # Ищем внешнюю ссылку на видео (YouTube / VK) в любом сообщении группы
             external_url = None
 
-            # Сначала ищем в основном текстовом сообщении
             if post:
                 external_url = find_external_video_url_in_message(post)
-                if external_url:
-                    rep.log(f"[DEBUG] Найдена ссылка в посте {post.id}: {external_url}")
 
-            # Если не нашли, проверяем остальные сообщения в группе (например, только картинка с превью)
             if not external_url:
                 for m in group:
                     external_url = find_external_video_url_in_message(m)
                     if external_url:
-                        rep.log(
-                            f"[DEBUG] Найдена ссылка в медиа/превью поста: {external_url}"
-                        )
                         break
 
-            # Внешнее видео — дополнительно, не вместо.
             external_video = bool(
                 external_url and opts.videos and getattr(opts, "download_youtube", True)
             )
 
-            rep.log(f"[DEBUG] Итоговый флаг external_video: {external_video}")
-
-            if not external_url:
+            # Собираем видео, ИСКЛЮЧАЯ гифки
+            videos = []
+            if opts.videos:
                 for m in group:
-                    webpage = getattr(m, "web_preview", None) or getattr(
-                        getattr(m, "media", None), "webpage", None
-                    )
-                    if webpage and getattr(webpage, "url", None):
-                        external_url = find_external_video_url(webpage.url)
-                        if external_url:
-                            rep.log(
-                                f"[DEBUG] Найдена ссылка в web_preview: {external_url}"
-                            )
-                            break
+                    if m.video and not is_gif(m):
+                        videos.append(m)
+                    elif is_gif(m):
+                        rep.log(f"⏭️ Пропускаю гифку в посте {post_id}")
 
-            # Внешнее видео — дополнительно, не вместо
-            external_video = bool(
-                external_url and opts.videos and getattr(opts, "download_youtube", True)
-            )
-
-            # --- ВРЕМЕННАЯ ОТЛАДКА: добавь эту строку ---
-            rep.log(
-                f"[DEBUG] external_url={external_url}, opts.videos={opts.videos}, download_youtube={getattr(opts, 'download_youtube', 'NOT FOUND')}"
-            )
-            rep.log(f"[DEBUG] Итоговый флаг external_video: {external_video}")
-            # ---------------------------------------------
-
-            # Обычные медиа поста — всегда собираем, если включены
-            videos = [m for m in group if m.video] if opts.videos else []
-            photos = (
-                [m for m in group if m.photo and not m.video] if opts.photos else []
-            )
-
-            # Внешнее видео — дополнительно, не вместо.
-            # Проверяем и videos, и download_youtube (с защитой getattr на случай старых объектов)
-            external_video = bool(
-                external_url and opts.videos and getattr(opts, "download_youtube", True)
-            )
+            # Собираем фото, ИСКЛЮЧАЯ гифки и видео
+            photos = []
+            if opts.photos:
+                for m in group:
+                    if m.photo and not m.video and not is_gif(m):
+                        photos.append(m)
 
             targets = build_targets(
                 root, PHOTO_DIR, post_id, photos, ".jpg"
@@ -414,7 +537,6 @@ async def save_media(client, entity, opts, rep):
             if targets:
                 stats["posts"] += 1
                 source = post or group[0]
-                # update, а не замена: поля, записанные при сохранении текстов (длина), остаются
                 meta.setdefault(str(post_id), {}).update(
                     {
                         "date": source.date.replace(tzinfo=None).isoformat(
@@ -430,45 +552,62 @@ async def save_media(client, entity, opts, rep):
                 video_output_dir = join(root, VIDEO_DIR)
                 rep.log(f"Скачиваю внешнее видео: {external_url}")
 
-                # Вызываем функцию и получаем реальное имя файла
-                actual_filename = await to_thread(
+                result = await to_thread(
                     download_external_video,
                     external_url,
                     video_output_dir,
                     post_id,
                     rep,
+                    yt_rep,
+                    True,  # skip_live=True — пропускать live-стримы
                 )
 
-                if actual_filename:
-                    stats["files"] += 1
-                    stats["posts"] += 1
-                    opts.fresh.add(post_id)
+                if result:
+                    actual_filename, navigator_title = result
 
-                    # Обновляем meta
-                    source = post or group[0]
-                    meta.setdefault(str(post_id), {}).update(
-                        {
-                            "date": source.date.replace(tzinfo=None).isoformat(
-                                timespec="minutes"
-                            ),
-                            "views": source.views or 0,
-                            "title": make_title(post) if post else "",
-                        }
-                    )
-
-                    # Создаем ярлык для Навигатора!
+                    # Проверяем валидность скачанного видео
                     video_path = join(video_output_dir, actual_filename)
-                    if exists(video_path):
-                        post_dir = join(root, POSTS_DIR, str(post_id))
-                        makedirs(post_dir, exist_ok=True)
-                        link = link_path(post_dir, video_path)
-                        if not exists(link):
-                            pending_links.append((abspath(link), abspath(video_path)))
+                    if not is_valid_media_file(video_path):
+                        rep.log(f"⚠️ Скачанное видео повреждено: {actual_filename}")
+                        if exists(video_path):
+                            remove(video_path)
+                        stats["failed"] += 1
+                    else:
+                        stats["files"] += 1
+                        stats["posts"] += 1
+                        opts.fresh.add(post_id)
+
+                        source = post or group[0]
+
+                        current_post_title = make_title(post) if post else ""
+                        if current_post_title:
+                            meta_title = f"{current_post_title} | {navigator_title}"
+                        else:
+                            meta_title = navigator_title
+
+                        meta.setdefault(str(post_id), {}).update(
+                            {
+                                "date": source.date.replace(tzinfo=None).isoformat(
+                                    timespec="minutes"
+                                ),
+                                "views": source.views or 0,
+                                "title": meta_title,
+                            }
+                        )
+
+                        if exists(video_path):
+                            post_dir = join(root, POSTS_DIR, str(post_id))
+                            makedirs(post_dir, exist_ok=True)
+                            link = link_path(post_dir, video_path)
+                            if not exists(link):
+                                pending_links.append(
+                                    (abspath(link), abspath(video_path))
+                                )
                 else:
                     stats["failed"] += 1
 
             for msg, path in targets:
-                if exists(path):  # уже скачано раньше
+                if exists(path):
                     stats["skipped"] += 1
                     continue
 
@@ -488,11 +627,10 @@ async def save_media(client, entity, opts, rep):
                 if ok:
                     stats["files"] += 1
                     stats["bytes"] += size
-                    opts.fresh.add(post_id)  # ← ДОБАВЛЕНО
+                    opts.fresh.add(post_id)
                 else:
                     stats["failed"] += 1
 
-            # папка поста: только ярлыки (на текст из «Текст постов» и на все медиафайлы поста)
             if targets and not opts.dry_run:
                 post_dir = join(root, POSTS_DIR, str(post_id))
                 makedirs(post_dir, exist_ok=True)
@@ -512,9 +650,7 @@ async def save_media(client, entity, opts, rep):
         cancelled = True
     finally:
         if not opts.dry_run:
-            save_meta(
-                meta_path, meta
-            )  # данные постов сохраняем всегда, даже при остановке
+            save_meta(meta_path, meta)
 
     if pending_links and not opts.dry_run:
         rep.log(f"Создаю ярлыки: {len(pending_links)}...")
@@ -537,3 +673,166 @@ async def save_media(client, entity, opts, rep):
     if cancelled:
         raise Cancelled
     return stats
+
+
+def verify_and_cleanup_media(root: str, rep) -> dict:
+    """
+    Рекурсивно проверяет ВСЕ медиафайлы в папке канала.
+    Удаляет битые файлы и возвращает статистику.
+    """
+    stats = {"checked": 0, "valid": 0, "invalid": 0, "removed": []}
+
+    rep.log(f"🔍 Начинаю проверку файлов в: {root}")
+
+    # Рекурсивно обходим ВСЕ файлы в папке канала
+    for dirpath, dirnames, filenames in os.walk(root):
+        # Пропускаем системные папки
+        if any(skip in dirpath for skip in ["__pycache__", ".git", ".venv"]):
+            continue
+
+        for filename in filenames:
+            filepath = join(dirpath, filename)
+            ext = os.path.splitext(filename)[1].lower()
+
+            # Проверяем только медиафайлы
+            if ext in (
+                ".jpg",
+                ".jpeg",
+                ".png",
+                ".gif",
+                ".webp",
+                ".mp4",
+                ".mkv",
+                ".webm",
+                ".mov",
+                ".avi",
+            ):
+                stats["checked"] += 1
+                rep.log(f"  Проверяю: {relpath(filepath, root)}")
+
+                is_valid = False
+
+                # Для изображений используем Pillow
+                if ext in (".jpg", ".jpeg", ".png", ".gif", ".webp"):
+                    is_valid = _verify_image_file(filepath)
+                # Для видео проверяем магические байты
+                elif ext in (".mp4", ".mkv", ".webm", ".mov", ".avi"):
+                    is_valid = _verify_video_file(filepath)
+
+                if is_valid:
+                    stats["valid"] += 1
+                else:
+                    stats["invalid"] += 1
+                    stats["removed"].append(filepath)
+                    try:
+                        remove(filepath)
+                        rep.log(f"🗑️ Удален битый файл: {relpath(filepath, root)}")
+                    except Exception as e:
+                        rep.log(f"⚠️ Не удалось удалить {relpath(filepath, root)}: {e}")
+
+    # Теперь проверяем ярлыки в папках постов
+    posts_dir = join(root, POSTS_DIR)
+    if exists(posts_dir):
+        rep.log(f"🔗 Проверяю ярлыки в папках постов...")
+        for post_folder in os.listdir(posts_dir):
+            post_path = join(posts_dir, post_folder)
+            if os.path.isdir(post_path):
+                for item in os.listdir(post_path):
+                    item_path = join(post_path, item)
+
+                    # Проверяем ярлыки (.lnk на Windows)
+                    if platform == "win32" and item.endswith(".lnk"):
+                        try:
+                            # Читаем целевой путь из ярлыка через PowerShell
+                            import subprocess
+
+                            result = subprocess.run(
+                                [
+                                    "powershell",
+                                    "-NoProfile",
+                                    "-Command",
+                                    f'(New-Object -ComObject WScript.Shell).CreateShortcut("{item_path}").TargetPath',
+                                ],
+                                capture_output=True,
+                                text=True,
+                            )
+                            target = result.stdout.strip()
+
+                            if target and not exists(target):
+                                remove(item_path)
+                                rep.log(f"🗑️ Удален ярлык без целевого файла: {item}")
+                        except Exception:
+                            pass
+
+                    # Проверяем симлинки на других ОС
+                    elif platform != "win32" and os.path.islink(item_path):
+                        target = os.readlink(item_path)
+                        if not exists(target):
+                            remove(item_path)
+                            rep.log(f"🗑️ Удален симлинк без целевого файла: {item}")
+
+    return stats
+
+
+def _verify_image_file(filepath: str) -> bool:
+    """Проверяет валидность изображения через Pillow."""
+    try:
+        if not exists(filepath):
+            return False
+
+        # Проверка размера (файлы меньше 100 байт подозрительны)
+        if os.path.getsize(filepath) < 100:
+            return False
+
+        # Проверяем через Pillow
+        from PIL import Image
+
+        with Image.open(filepath) as img:
+            # Если это анимированный GIF или APNG - считаем невалидным
+            if getattr(img, "is_animated", False):
+                return False
+
+            img.verify()  # Проверяет целостность файла
+
+        # Повторное открытие для полной проверки
+        with Image.open(filepath) as img:
+            img.load()  # Загружает данные
+
+        return True
+    except Exception as e:
+        return False
+
+
+def _verify_video_file(filepath: str) -> bool:
+    """Проверяет валидность видеофайла."""
+    try:
+        if not exists(filepath):
+            return False
+
+        # Проверка размера (видео меньше 10 КБ подозрительно)
+        if os.path.getsize(filepath) < 10240:
+            return False
+
+        # Проверка магических байтов
+        with open(filepath, "rb") as f:
+            header = f.read(16)
+
+            if len(header) < 8:
+                return False
+
+            # MP4/MOV
+            if len(header) >= 8 and header[4:8] == b"ftyp":
+                return True
+
+            # WebM/MKV
+            if header.startswith(b"\x1a\x45\xdf\xa3"):
+                return True
+
+            # AVI
+            if header.startswith(b"RIFF") and header[8:12] == b"AVI ":
+                return True
+
+        # Если ничего не подошло - файл невалидный
+        return False
+    except Exception:
+        return False

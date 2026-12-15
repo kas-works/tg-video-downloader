@@ -85,10 +85,18 @@ def scan_media(root, kind_dir):
             ]
             if files:
                 result[int(name)] = files
-        elif (
-            isfile(path) and not name.endswith(".part") and splitext(name)[0].isdigit()
-        ):
-            result[int(splitext(name)[0])] = [path]
+        elif isfile(path) and not name.endswith(".part"):
+            # Проверяем: либо обычный файл {id}.mp4, либо YouTube-файл {id}_YouTube видео....mp4
+            stem = splitext(name)[0]
+            if stem.isdigit():
+                # Обычное видео: 4334.mp4
+                result[int(stem)] = [path]
+            elif "_" in stem and stem.split("_")[0].isdigit():
+                # YouTube-видео: 4334_YouTube видео. Название.mp4
+                post_id = int(stem.split("_")[0])
+                if post_id not in result:
+                    result[post_id] = []
+                result[post_id].append(path)
     return result
 
 
@@ -349,6 +357,13 @@ def render(root, data, tz_name, emphasized=frozenset()):
 
         fill = (strong if bold else base)[band]
 
+        # Определяем, есть ли среди видео YouTube-файлы
+        youtube_videos = [v for v in post_videos if "_YouTube видео." in basename(v)]
+        regular_videos = [
+            v for v in post_videos if "_YouTube видео." not in basename(v)
+        ]
+
+        # Для колонки "видео" (счетчик) учитываем все видео
         posts_ws.append(
             [post_id, date, views, title, length, len(post_photos), len(post_videos)]
         )
@@ -361,18 +376,35 @@ def render(root, data, tz_name, emphasized=frozenset()):
             set_link(posts_ws.cell(row, 8), post_dir, "папка")
         if post_id in data.texts:
             set_link(posts_ws.cell(row, 9), data.texts[post_id], f"{post_id}.md")
+
+        # Фото: обычная логика
         add_media_link(posts_ws.cell(row, 10), post_photos)
-        add_media_link(posts_ws.cell(row, 11), post_videos)
+
+        # Видео: если есть YouTube, пишем "Видео из ютуба", иначе обычная логика
+        if youtube_videos:
+            # Берем первое YouTube-видео для ссылки
+            set_link(posts_ws.cell(row, 11), youtube_videos[0], "Видео из ютуба")
+        elif regular_videos:
+            add_media_link(posts_ws.cell(row, 11), regular_videos)
+
         paint(posts_ws, row, POSTS_COLUMNS, fill, bold)
 
+        # Лист "Файлы": добавляем все видео, но для YouTube пишем специальное название
         for kind, items in (("фото", post_photos), ("видео", post_videos)):
             for number, path in enumerate(items, start=1):
                 size_mb = round(stat(path).st_size / 1024**2, 2)
+
+                # Определяем отображаемое имя файла
+                if kind == "видео" and "_YouTube видео." in basename(path):
+                    display_name = "Видео из ютуба"
+                else:
+                    display_name = relpath(path, root)
+
                 files_ws.append([post_id, date, title, kind, number, None, size_mb])
                 file_row = files_ws.max_row
                 if date:
                     files_ws.cell(file_row, 2).number_format = DATE_FORMAT
-                set_link(files_ws.cell(file_row, 6), path, relpath(path, root))
+                set_link(files_ws.cell(file_row, 6), path, display_name)
                 paint(files_ws, file_row, FILES_COLUMNS, fill, bold)
                 total_files += 1
 

@@ -62,6 +62,7 @@ def new_profile(api_id, api_hash, name=""):
         "api_hash": api_hash,
         "tg_user_id": None,
         "out_dir": "",
+        "channel_dirs": {},  # <-- ДОБАВЛЕНО: словарь переопределений папок для каналов
     }
 
 
@@ -107,6 +108,34 @@ def has_credentials(item):
 
 
 # ---------- настройки ----------
+
+
+def channel_out_dir(settings, profile, channel_id):
+    """Возвращает папку для конкретного канала.
+    Если есть переопределение, возвращает его, иначе — глобальную папку профиля."""
+    channel_dirs = profile.get("channel_dirs", {})
+    # channel_id может быть int, приводим к str для безопасного использования как ключа в JSON
+    cid_str = str(channel_id)
+    if cid_str in channel_dirs:
+        return channel_dirs[cid_str]
+    return profile_out_dir(settings, profile)
+
+
+def set_channel_out_dir(settings, profile, channel_id, path):
+    """Устанавливает индивидуальную папку для канала и сохраняет настройки."""
+    if "channel_dirs" not in profile:
+        profile["channel_dirs"] = {}
+    profile["channel_dirs"][str(channel_id)] = path
+    save_settings(settings)
+
+
+def reset_channel_out_dir(settings, profile, channel_id):
+    """Удаляет переопределение папки для канала, возвращая его к глобальной папке."""
+    if "channel_dirs" in profile:
+        cid_str = str(channel_id)
+        if cid_str in profile["channel_dirs"]:
+            del profile["channel_dirs"][cid_str]
+            save_settings(settings)
 
 
 def load_settings(use_env=False):

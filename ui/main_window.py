@@ -13,13 +13,16 @@ from PySide6.QtWidgets import (
 
 from core.avatars import avatar_file, remove_avatar
 from core.settings import (
+    channel_out_dir,  # <-- ДОБАВЛЕНО
     delete_profile_files,
     display_name,
     find_profile,
     new_profile,
     profile_out_dir,
     profile_session,
+    reset_channel_out_dir,  # <-- ДОБАВЛЕНО
     save_settings,
+    set_channel_out_dir,  # <-- ДОБАВЛЕНО
 )
 from core.utils import safe_name
 from ui.login_view import LoginView
@@ -93,8 +96,13 @@ class MainWindow(QMainWindow):
         self.main.panel.stop_requested.connect(self.worker.stop_download)
         self.main.panel.folder_changed.connect(self.on_folder_changed)
         self.main.refresh_requested.connect(self.on_refresh_channels)
+        self.main.panel.folder_changed.connect(self.on_folder_changed)
+        self.main.panel.folder_reset_requested.connect(
+            self.on_folder_reset
+        )  # <-- ДОБАВЛЕНО
 
         self.worker.channel_avatar_loaded.connect(self.main.set_channel_avatar)
+        self.worker.youtube_progress.connect(self.main.panel.set_youtube_progress)
 
         self.start()
 
@@ -229,6 +237,8 @@ class MainWindow(QMainWindow):
     # ---------- папка профиля (Задача 1) ----------
 
     def ask_out_dir(self, profile):
+        """Запрашивает папку для сохранения постов.
+        Возвращает True при успехе, False при отмене или ошибке."""
         start_dir = self.settings.get("out_dir") or str(Path.home())
         base = QFileDialog.getExistingDirectory(
             self,
@@ -238,7 +248,7 @@ class MainWindow(QMainWindow):
             QFileDialog.Option.ShowDirsOnly,
         )
         if not base:
-            return
+            return False
 
         target = Path(base) / safe_name(display_name(profile))
         try:
@@ -248,10 +258,12 @@ class MainWindow(QMainWindow):
                 self,
                 APP_TITLE,
                 f"Не удалось создать папку:\n{target}\n\n{exc}\n"
-                "Будет использована папка по умолчанию.",
+                "Операция отменена. Попробуйте выбрать другую папку.",
             )
-            return
+            return False
+
         profile["out_dir"] = str(target)
+        return True
 
     # ---------- вход ----------
 
@@ -282,7 +294,6 @@ class MainWindow(QMainWindow):
     def on_qr_ready(self, url, lifetime):
         if not self.on_login_screen():
             return
-        self.commit_profile()
         self.login.show_qr(url, lifetime)
 
     @Slot()
@@ -315,10 +326,13 @@ class MainWindow(QMainWindow):
             self.login.show_error(OWNER_MISMATCH)
             return
 
-        self.commit_profile()
+        # ВАЖНО: Мы НЕ вызываем commit_profile() здесь!
+        # Профиль остаётся "черновиком" (pending), пока пользователь не пройдёт все шаги.
+
         if owner is None:
             profile["tg_user_id"] = tg_id
 
+        # ШАГ 1: Имя профиля
         if not profile.get("name"):
             text, ok = QInputDialog.getText(
                 self,
@@ -327,15 +341,25 @@ class MainWindow(QMainWindow):
                 QLineEdit.EchoMode.Normal,
                 name[:NAME_LIMIT],
             )
+            if not ok:
+                self._cancel_profile_creation(profile)
+                return
+
             chosen = text.strip() if ok else ""
             profile["name"] = (chosen or name)[:NAME_LIMIT]
 
+        # ШАГ 2: Папка профиля
         if not profile.get("out_dir"):
-            self.ask_out_dir(profile)
+            success = self.ask_out_dir(profile)
+            if not success:
+                self._cancel_profile_creation(profile)
+                return
 
+        # ВСЁ УСПЕШНО: только теперь сохраняем профиль как настоящий
+        self.commit_profile()
         save_settings(self.settings)
-        self.account_name = name
 
+        self.account_name = name
         self.main.set_user(display_name(profile), avatar_file(profile["id"]))
         self.stack.setCurrentWidget(self.main)
         self.worker.load_channels()
@@ -344,6 +368,29 @@ class MainWindow(QMainWindow):
         from PySide6.QtCore import QTimer
 
         QTimer.singleShot(500, lambda: self.worker.load_avatar(profile["id"]))
+
+    def _cancel_profile_creation(self, profile):
+        """Откатывает создание профиля, если пользователь нажал Отмена на любом шаге."""
+        self.worker.cancel_login()
+
+        # ВАЖНО: Синхронно закрываем сессию на стороне Telegram.
+        # Программа подождет до 5 секунд, пока сервер гарантированно удалит это устройство,
+        # прежде чем мы удалим локальные файлы и вернем пользователя к ключам.
+        self.worker.logout_sync(timeout=5.0)
+
+        # Если это был новый (черновой) профиль, удаляем его из настроек и чистим файлы
+        if self.pending and self.pending["id"] == profile["id"]:
+            self.settings["profiles"] = [
+                p for p in self.settings["profiles"] if p["id"] != profile["id"]
+            ]
+            delete_profile_files(profile)
+            save_settings(self.settings)
+
+        self.profile = None
+        self.pending = None
+
+        # Возвращаемся к вводу ключей, подставляя их как черновик для исправления
+        self.show_registration(values=(profile["api_id"], profile["api_hash"]))
 
     @Slot(str, object)
     def on_avatar_loaded(self, profile_id, path):
@@ -356,9 +403,14 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def on_channel_selected(self, info):
+        # Получаем глобальную и текущую (возможно, переопределенную) папки
+        global_dir = profile_out_dir(self.settings, self.profile)
+        current_dir = channel_out_dir(self.settings, self.profile, info.id)
+
         self.main.panel.set_channel(
             info,
-            profile_out_dir(self.settings, self.profile),
+            global_dir,
+            current_dir,
             self.settings["timezone"],
         )
         self.worker.load_counts(info.id)
@@ -386,9 +438,26 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def on_folder_changed(self, path):
-        if self.profile:
-            self.profile["out_dir"] = path
-            save_settings(self.settings)
+        info = self.main.current_info()
+        if self.profile and info:
+            # Сохраняем как индивидуальную папку для этого канала
+            set_channel_out_dir(self.settings, self.profile, info.id, path)
+
+    @Slot()
+    def on_folder_reset(self):
+        info = self.main.current_info()
+        if self.profile and info:
+            # Удаляем переопределение из настроек
+            reset_channel_out_dir(self.settings, self.profile, info.id)
+
+            # Обновляем панель, чтобы она показала глобальную папку и скрыла кнопку "Сбросить"
+            global_dir = profile_out_dir(self.settings, self.profile)
+            self.main.panel.set_channel(
+                info,
+                global_dir,
+                global_dir,
+                self.settings["timezone"],
+            )
 
     # ---------- настройки ----------
 
@@ -399,7 +468,26 @@ class MainWindow(QMainWindow):
         dialog.theme_changed.connect(self.on_theme)
         dialog.switch_requested.connect(self.on_switch_profile)
         dialog.logout_requested.connect(self.on_logout_requested)
+        dialog.default_folder_changed.connect(
+            self.on_default_folder_changed
+        )  # <-- ДОБАВЛЕНО
         dialog.exec()
+
+    @Slot(str)
+    def on_default_folder_changed(self, new_path):
+        """Обновляет глобальную папку профиля при изменении через настройки."""
+        if self.profile:
+            self.profile["out_dir"] = new_path
+            save_settings(self.settings)
+
+            # Если текущий открытый канал НЕ имеет переопределения, обновляем его отображение
+            info = self.main.current_info()
+            if info:
+                current_dir = channel_out_dir(self.settings, self.profile, info.id)
+                global_dir = profile_out_dir(self.settings, self.profile)
+                self.main.panel.set_channel(
+                    info, global_dir, current_dir, self.settings["timezone"]
+                )
 
     @Slot(str)
     def on_theme(self, name):

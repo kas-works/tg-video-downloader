@@ -64,9 +64,10 @@ class ElidedLabel(QLabel):
 
 
 class DownloadPanel(QFrame):
-    start_requested = Signal(object)  # Options
+    start_requested = Signal(object)
     stop_requested = Signal()
     folder_changed = Signal(str)
+    folder_reset_requested = Signal()  # <-- ДОБАВЛЕНО
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -170,11 +171,21 @@ class DownloadPanel(QFrame):
         self.folder = ElidedLabel()
         self.choose = QPushButton("Выбрать…")
         self.choose.clicked.connect(self._choose_folder)
+
+        # --- НОВАЯ КНОПКА СБРОСА ---
+        self.reset_folder = QPushButton("Сбросить")
+        self.reset_folder.setProperty("role", "flat")
+        self.reset_folder.setToolTip("Вернуть папку по умолчанию для этого канала")
+        self.reset_folder.clicked.connect(lambda: self.folder_reset_requested.emit())
+        self.reset_folder.hide()  # Скрыта по умолчанию
+        # ---------------------------
+
         open_folder = QPushButton("Открыть")
         open_folder.clicked.connect(self._open_folder)
         folder_row.addWidget(folder_label)
         folder_row.addWidget(self.folder, 1)
         folder_row.addWidget(self.choose)
+        folder_row.addWidget(self.reset_folder)  # <-- ДОБАВЛЕНО
         folder_row.addWidget(open_folder)
         layout.addLayout(folder_row)
         self._folder_row = folder_row
@@ -221,6 +232,33 @@ class DownloadPanel(QFrame):
         self.percent.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )
+
+        # Прогресс-бар для YouTube
+        yt_bar_row = QHBoxLayout()
+        yt_bar_row.setSpacing(12)
+        self.yt_label = QLabel("YouTube:")
+        self.yt_label.setFixedWidth(60)
+        self.yt_label.setProperty("role", "muted")
+        self.yt_bar = QProgressBar()
+        self.yt_bar.setProperty("role", "download")
+        self.yt_bar.setTextVisible(False)
+        self.yt_bar.setRange(0, 100)
+        self.yt_bar.setValue(0)
+        self.yt_percent = QLabel("0%")
+        self.yt_percent.setFixedWidth(48)
+        self.yt_percent.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        yt_bar_row.addWidget(self.yt_label)
+        yt_bar_row.addWidget(self.yt_bar, 1)
+        yt_bar_row.addWidget(self.yt_percent)
+        layout.addLayout(yt_bar_row)
+
+        # Скрываем YouTube-бар по умолчанию
+        self.yt_label.hide()
+        self.yt_bar.hide()
+        self.yt_percent.hide()
+
         bar_row.addWidget(self.bar, 1)
         bar_row.addWidget(self.percent)
         layout.addLayout(bar_row)
@@ -257,10 +295,15 @@ class DownloadPanel(QFrame):
 
     # ---------- канал и папка ----------
 
-    def set_channel(self, info, out_dir, timezone):
+    def set_channel(self, info, global_out_dir, current_out_dir, timezone):
         self._info = info
-        self._out_dir = out_dir
+        self._global_out_dir = global_out_dir
+        self._out_dir = current_out_dir
         self._timezone = timezone or DEFAULT_TZ
+
+        # Определяем, является ли текущая папка переопределением
+        self._is_override = self._global_out_dir != self._out_dir
+
         self._show_folder()
         self._update_range_hint()
         self.log.clear()
@@ -311,9 +354,16 @@ class DownloadPanel(QFrame):
     def _show_folder(self):
         self.folder.set_full_text(self._out_dir)
         if self._info:
-            self.folder_hint.set_full_text(
-                f"Канал сохранится в подпапку «{safe_name(self._info.name)}»."
-            )
+            if self._is_override:
+                self.folder_hint.set_full_text(
+                    f"Индивидуальная папка. Канал сохранится в «{safe_name(self._info.name)}»."
+                )
+                self.reset_folder.show()
+            else:
+                self.folder_hint.set_full_text(
+                    f"Папка по умолчанию. Канал сохранится в подпапку «{safe_name(self._info.name)}»."
+                )
+                self.reset_folder.hide()
 
     def _choose_folder(self):
         start = self._out_dir if exists(self._out_dir) else ""
@@ -459,6 +509,21 @@ class DownloadPanel(QFrame):
             self.percent.setText("0%")
         self.progress_text.set_full_text(text)
 
+    @Slot(int, int, str)
+    def set_youtube_progress(self, percent: int, total: int, text: str):
+        """Обновляет прогресс-бар YouTube. Показывает его при любом значении."""
+        # ВСЕГДА показываем бар, когда идет загрузка (даже если пришло 0%)
+        self.yt_label.show()
+        self.yt_bar.show()
+        self.yt_percent.show()
+
+        safe_percent = max(0, min(100, percent))
+        self.yt_bar.setValue(safe_percent)
+        self.yt_percent.setText(f"{safe_percent}%")
+
+        if text:
+            self.progress_text.set_full_text(text)
+
     @Slot(str)
     def add_log(self, text):
         self.log.appendPlainText(f"{datetime.now():%H:%M:%S}  {text}")
@@ -468,6 +533,12 @@ class DownloadPanel(QFrame):
     def finish(self, status, dry_run, result):
         self._running = False
         self._stopping = False
+
+        # Скрываем YouTube-бар
+        self.yt_label.hide()
+        self.yt_bar.hide()
+        self.yt_percent.hide()
+
         if status == "done":
             self.bar.setValue(self.bar.maximum())
             self.percent.setText("100%")
