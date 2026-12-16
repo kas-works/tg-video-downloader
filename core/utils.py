@@ -25,10 +25,24 @@ def channel_folder(out_dir, entity):
     return join(out_dir, safe_name(getattr(entity, "title", None) or str(entity.id)))
 
 
-def is_skipped(msg):
+def is_skipped(msg, rep=None, post_id=None):
     """True для сообщений, которые не нужно сохранять."""
     text = (msg.raw_text or "").replace("’", "'").lower()
-    return any(phrase in text for phrase in SKIP_PHRASES)
+
+    # Проверяем каждую фразу
+    for phrase in SKIP_PHRASES:
+        if phrase in text:
+            # ВСЕГДА логируем, даже если rep или post_id не переданы
+            if rep:
+                rep.log(
+                    f"   ⚠️ is_skipped=True для msg_id={msg.id}: найдена фраза '{phrase}'"
+                )
+                if post_id:
+                    rep.log(f"      Пост: {post_id}")
+                rep.log(f"      Текст: {text[:150]}...")
+            return True
+
+    return False
 
 
 def make_title(msg, max_len=100):
@@ -56,6 +70,8 @@ def format_post(text):
         text,
     )
 
-    paragraphs = ["  \n".join(paragraph.split("\n")) for paragraph in text.split("\n\n")]
+    paragraphs = [
+        "  \n".join(paragraph.split("\n")) for paragraph in text.split("\n\n")
+    ]
     spacer = "\n\n\u00a0\n\n" if BLANK_LINES == "visible" else "\n\n"
     return spacer.join(paragraphs) + "\n"

@@ -33,67 +33,65 @@ def sanitize_filename(name: str) -> str:
 
 def is_valid_media_file(file_path: str) -> bool:
     """
-    Проверяет валидность медиафайла через магические байты и Pillow.
-    Возвращает True, если файл корректный и НЕ является гифкой.
+    Проверяет валидность медиафайла.
+    Более мягкая проверка, чтобы не удалять нормальные файлы.
     """
     try:
         if not exists(file_path):
             return False
 
         file_size = os.path.getsize(file_path)
-        if file_size < 1024:
+
+        # Файлы меньше 100 байт точно битые
+        if file_size < 100:
             return False
 
-        # Сначала проверяем через Pillow (для изображений)
         ext = os.path.splitext(file_path)[1].lower()
+
+        # Для изображений используем Pillow
         if ext in (".jpg", ".jpeg", ".png", ".gif", ".webp"):
             try:
                 from PIL import Image
 
                 with Image.open(file_path) as img:
-                    # Проверяем, не является ли это анимированным GIF
-                    if hasattr(img, "is_animated") and img.is_animated:
-                        return False  # Анимированные GIF не пропускаем
+                    # Если это анимированный GIF - считаем невалидным
+                    if getattr(img, "is_animated", False):
+                        return False
 
+                    # Просто проверяем, что файл открывается
                     img.verify()
-                with Image.open(file_path) as img:
-                    img.load()
                 return True
             except Exception:
                 return False
 
-        # Для видео проверяем магические байты
-        with open(file_path, "rb") as f:
-            header = f.read(16)
-
-            if len(header) < 8:
+        # Для видео проверяем размер и магические байты
+        if ext in (".mp4", ".mkv", ".webm", ".mov", ".avi"):
+            # Видео меньше 1 КБ подозрительно
+            if file_size < 1024:
                 return False
 
-            # JPEG
-            if header.startswith(b"\xff\xd8\xff"):
-                return True
+            with open(file_path, "rb") as f:
+                header = f.read(16)
 
-            # PNG
-            if header.startswith(b"\x89PNG"):
-                return True
+                if len(header) < 8:
+                    return False
 
-            # GIF - НЕ ПРОПУСКАЕМ
-            if header.startswith(b"GIF8"):
-                return False
+                # MP4/MOV
+                if len(header) >= 8 and header[4:8] == b"ftyp":
+                    return True
 
-            # MP4/MOV
-            if len(header) >= 8 and header[4:8] == b"ftyp":
-                return True
+                # WebM/MKV
+                if header.startswith(b"\x1a\x45\xdf\xa3"):
+                    return True
 
-            # WebM/MKV
-            if header.startswith(b"\x1a\x45\xdf\xa3"):
-                return True
-
-            # AVI
-            if header.startswith(b"RIFF") and header[8:12] == b"AVI ":
-                return True
+                # AVI
+                if header.startswith(b"RIFF") and header[8:12] == b"AVI ":
+                    return True
 
             return False
+
+        # Для неизвестных расширений - считаем валидным, если файл существует и не пустой
+        return file_size > 0
 
     except Exception:
         return False
@@ -147,33 +145,45 @@ def file_ext(msg, default):
     return (msg.file.ext if msg.file and msg.file.ext else None) or default
 
 
-def is_gif(msg) -> bool:
+def is_gif(msg, rep=None, post_id=None) -> bool:
     """
     Проверяет, является ли сообщение гифкой.
-    Telegram часто помечает гифки как видео, но MIME-тип у них image/gif.
+    Более осторожная проверка, чтобы не пропустить обычные фото.
     """
+    is_gif_result = False
+    reason = ""
+
     # Проверяем MIME-тип
     if hasattr(msg, "mime_type") and msg.mime_type:
         if msg.mime_type == "image/gif":
-            return True
+            if hasattr(msg, "document") and msg.document:
+                is_gif_result = True
+                reason = "document с mime=image/gif"
+            elif hasattr(msg, "video") and msg.video:
+                is_gif_result = True
+                reason = "video с mime=image/gif"
 
-    # Проверяем расширение файла
-    if hasattr(msg, "file") and msg.file:
+    # Проверяем расширение
+    if not is_gif_result and hasattr(msg, "file") and msg.file:
         ext = msg.file.ext.lower() if msg.file.ext else ""
         if ext == ".gif":
-            return True
+            is_gif_result = True
+            reason = f"расширение .gif"
 
-    # Проверяем атрибут animated (для анимированных стикеров)
-    if hasattr(msg, "video") and msg.video:
+    # Проверяем animated
+    if not is_gif_result and hasattr(msg, "video") and msg.video:
         if getattr(msg.video, "animated", False):
-            return True
+            is_gif_result = True
+            reason = "video.animated=True"
 
-    # Проверяем документ
-    if hasattr(msg, "document") and msg.document:
-        if hasattr(msg.document, "mime_type") and msg.document.mime_type == "image/gif":
-            return True
+    # Логируем результат
+    if rep and post_id:
+        if is_gif_result:
+            rep.log(f"   ⏭️ is_gif=True для msg_id={msg.id}: {reason}")
+        else:
+            rep.log(f"   ✓ is_gif=False для msg_id={msg.id}")
 
-    return False
+    return is_gif_result
 
 
 def build_targets(root, kind_dir, post_id, items, default_ext):
@@ -488,22 +498,32 @@ async def save_media(client, entity, opts, rep, yt_rep=None):
             stats["scanned"] += step(group, opts.limit)
             group.sort(key=lambda m: m.id)
 
-            if any(is_skipped(m) for m in group):
-                report()
-                continue
-
             post = next((m for m in group if m.text), None)
-            if post is None and opts.only_with_text:
+            post_id = post.id if post else group[0].id
+
+            rep.log(f"🔍 Пост {post_id}:")
+            rep.log(
+                f"   Сообщений: {len(group)}, Текст: {post is not None}, Медиа: {any(m.photo or m.video for m in group)}"
+            )
+
+            # 1. Проверка на пропуск
+            if any(is_skipped(m, rep, post_id) for m in group):
+                rep.log(f"   ⚠️ Пропущен (is_skipped)")
                 report()
                 continue
-            post_id = post.id if post else group[0].id
+
+            if post is None and opts.only_with_text:
+                rep.log(f"   ⏭️ Пропущен (нет текста)")
+                report()
+                continue
+
             opts.touched.add(post_id)
+            rep.log(f"   ✓ Прошел фильтры")
 
+            # 2. Внешние ссылки
             external_url = None
-
             if post:
                 external_url = find_external_video_url_in_message(post)
-
             if not external_url:
                 for m in group:
                     external_url = find_external_video_url_in_message(m)
@@ -513,23 +533,24 @@ async def save_media(client, entity, opts, rep, yt_rep=None):
             external_video = bool(
                 external_url and opts.videos and getattr(opts, "download_youtube", True)
             )
+            rep.log(f"   external_video={external_video}")
 
-            # Собираем видео, ИСКЛЮЧАЯ гифки
+            # 3. Сбор медиа (исключая гифки)
             videos = []
             if opts.videos:
                 for m in group:
-                    if m.video and not is_gif(m):
+                    if m.video and not is_gif(m, rep, post_id):
                         videos.append(m)
-                    elif is_gif(m):
-                        rep.log(f"⏭️ Пропускаю гифку в посте {post_id}")
 
-            # Собираем фото, ИСКЛЮЧАЯ гифки и видео
             photos = []
             if opts.photos:
                 for m in group:
-                    if m.photo and not m.video and not is_gif(m):
+                    if m.photo and not m.video and not is_gif(m, rep, post_id):
                         photos.append(m)
 
+            rep.log(f"   📋 Итого: {len(photos)} фото, {len(videos)} видео")
+
+            # 4. Формирование целей
             targets = build_targets(
                 root, PHOTO_DIR, post_id, photos, ".jpg"
             ) + build_targets(root, VIDEO_DIR, post_id, videos, ".mp4")
@@ -546,45 +567,32 @@ async def save_media(client, entity, opts, rep, yt_rep=None):
                         "title": make_title(post) if post else "",
                     }
                 )
+                rep.log(f"   🎯 Целевых файлов: {len(targets)}")
 
-            # Скачивание внешнего видео (YouTube / VK)
+            # 5. Скачивание внешнего видео (YouTube/VK)
             if external_video and external_url and not opts.dry_run:
-                video_output_dir = join(root, VIDEO_DIR)
-                rep.log(f"Скачиваю внешнее видео: {external_url}")
-
+                rep.log(f"   📥 Скачиваю внешнее видео: {external_url}")
                 result = await to_thread(
                     download_external_video,
                     external_url,
-                    video_output_dir,
+                    join(root, VIDEO_DIR),
                     post_id,
                     rep,
                     yt_rep,
-                    True,  # skip_live=True — пропускать live-стримы
+                    True,
                 )
-
                 if result:
                     actual_filename, navigator_title = result
-
-                    # Проверяем валидность скачанного видео
-                    video_path = join(video_output_dir, actual_filename)
-                    if not is_valid_media_file(video_path):
-                        rep.log(f"⚠️ Скачанное видео повреждено: {actual_filename}")
-                        if exists(video_path):
-                            remove(video_path)
-                        stats["failed"] += 1
-                    else:
+                    video_path = join(root, VIDEO_DIR, actual_filename)
+                    if is_valid_media_file(video_path):
                         stats["files"] += 1
                         stats["posts"] += 1
                         opts.fresh.add(post_id)
 
                         source = post or group[0]
-
-                        current_post_title = make_title(post) if post else ""
-                        if current_post_title:
-                            meta_title = f"{current_post_title} | {navigator_title}"
-                        else:
-                            meta_title = navigator_title
-
+                        meta_title = f"{make_title(post) if post else ''} | {navigator_title}".strip(
+                            " |"
+                        )
                         meta.setdefault(str(post_id), {}).update(
                             {
                                 "date": source.date.replace(tzinfo=None).isoformat(
@@ -595,20 +603,26 @@ async def save_media(client, entity, opts, rep, yt_rep=None):
                             }
                         )
 
+                        post_dir = join(root, POSTS_DIR, str(post_id))
+                        makedirs(post_dir, exist_ok=True)
+                        link = link_path(post_dir, video_path)
+                        if not exists(link):
+                            pending_links.append((abspath(link), abspath(video_path)))
+                        rep.log(f"   ✅ Внешнее видео скачано")
+                    else:
+                        rep.log(f"   ⚠️ Внешнее видео повреждено, удалено")
                         if exists(video_path):
-                            post_dir = join(root, POSTS_DIR, str(post_id))
-                            makedirs(post_dir, exist_ok=True)
-                            link = link_path(post_dir, video_path)
-                            if not exists(link):
-                                pending_links.append(
-                                    (abspath(link), abspath(video_path))
-                                )
+                            remove(video_path)
+                        stats["failed"] += 1
                 else:
                     stats["failed"] += 1
+                    rep.log(f"   ❌ Ошибка скачивания внешнего видео")
 
+            # 6. Скачивание обычных файлов Telegram
             for msg, path in targets:
                 if exists(path):
                     stats["skipped"] += 1
+                    rep.log(f"   ⏭️ Уже есть: {relpath(path, root)}")
                     continue
 
                 size = msg.file.size if msg.file and msg.file.size else 0
@@ -617,20 +631,23 @@ async def save_media(client, entity, opts, rep, yt_rep=None):
                     stats["bytes"] += size
                     continue
 
-                label = f"пост {post_id}: {relpath(path, root)}"
+                rep.log(f"   📥 Скачиваю: {relpath(path, root)} ({size / 1024:.1f} КБ)")
                 ok = await download_file(
                     msg,
                     path,
                     rep,
-                    lambda percent, label=label: report(f"{label} {percent}%"),
+                    lambda percent, p=path: report(f"{relpath(p, root)} {percent}%"),
                 )
                 if ok:
                     stats["files"] += 1
                     stats["bytes"] += size
                     opts.fresh.add(post_id)
+                    rep.log(f"   ✅ Скачано: {relpath(path, root)}")
                 else:
                     stats["failed"] += 1
+                    rep.log(f"   ❌ Ошибка: {relpath(path, root)}")
 
+            # 7. Создание ярлыков для поста
             if targets and not opts.dry_run:
                 post_dir = join(root, POSTS_DIR, str(post_id))
                 makedirs(post_dir, exist_ok=True)
@@ -645,6 +662,7 @@ async def save_media(client, entity, opts, rep, yt_rep=None):
                     if not exists(link):
                         pending_links.append((abspath(link), abspath(path)))
 
+            rep.log(f"   ✅ Пост {post_id} полностью обработан")
             report()
     except Cancelled:
         cancelled = True
@@ -809,19 +827,25 @@ def _verify_video_file(filepath: str) -> bool:
         if not exists(filepath):
             return False
 
-        # Проверка размера (видео меньше 10 КБ подозрительно)
-        if os.path.getsize(filepath) < 10240:
+        file_size = os.path.getsize(filepath)
+
+        # Видео меньше 1 КБ подозрительно
+        if file_size < 1024:
             return False
 
         # Проверка магических байтов
         with open(filepath, "rb") as f:
-            header = f.read(16)
+            header = f.read(32)  # Читаем больше байт для надежности
 
             if len(header) < 8:
                 return False
 
-            # MP4/MOV
+            # MP4/MOV (ftyp на 4-8 позиции)
             if len(header) >= 8 and header[4:8] == b"ftyp":
+                return True
+
+            # MP4/MOV (альтернативный вариант - ftyp в начале)
+            if header.startswith(b"ftyp"):
                 return True
 
             # WebM/MKV
@@ -829,10 +853,26 @@ def _verify_video_file(filepath: str) -> bool:
                 return True
 
             # AVI
-            if header.startswith(b"RIFF") and header[8:12] == b"AVI ":
+            if (
+                header.startswith(b"RIFF")
+                and len(header) >= 12
+                and header[8:12] == b"AVI "
+            ):
                 return True
 
-        # Если ничего не подошло - файл невалидный
+            # MPEG-TS (часто используется для потокового видео)
+            if header[0:1] == b"\x47":
+                return True
+
+            # FLV
+            if header.startswith(b"FLV"):
+                return True
+
+        # Если ничего не подошло, но файл больше 100 КБ - считаем валидным
+        # (возможно, это видео в неизвестном формате)
+        if file_size > 102400:
+            return True
+
         return False
     except Exception:
         return False
