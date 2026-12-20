@@ -1,6 +1,8 @@
 """
 Менеджер yt-dlp.exe: скачивает, обновляет и вызывает через subprocess.
 Прогресс скачивания передаётся в реальном времени через callback.
+ИСПРАВЛЕНО: добавлены таймауты сети, сокращено время ожидания, очищены логи ошибок,
+добавлена функция is_video_too_long.
 """
 
 import json
@@ -16,14 +18,14 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Optional
 
-# URL для проверки и скачивания yt-dlp
 YTDLP_VERSION_URL = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"
 YTDLP_DOWNLOAD_URL = (
     "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
 )
 
-# Таймаут для скачивания видео (60 минут - для длинных видео)
-DOWNLOAD_TIMEOUT = 3600
+# Максимальное время ожидания: 5 минут (300 секунд).
+# Если YouTube не отдает видео за это время, он этого не сделает и за час.
+DOWNLOAD_TIMEOUT = 300
 
 
 def get_ytdlp_path() -> Path:
@@ -44,10 +46,7 @@ def get_ytdlp_version() -> Optional[str]:
         return None
     try:
         result = subprocess.run(
-            [str(ytdlp_path), "--version"],
-            capture_output=True,
-            text=True,
-            timeout=10,
+            [str(ytdlp_path), "--version"], capture_output=True, text=True, timeout=10
         )
         if result.returncode == 0:
             return result.stdout.strip()
@@ -73,12 +72,10 @@ def download_ytdlp(
                 progress_callback(percent, f"Скачивание: {percent}%")
 
         urllib.request.urlretrieve(YTDLP_DOWNLOAD_URL, tmp_path, reporthook)
-
         ytdlp_path.parent.mkdir(parents=True, exist_ok=True)
         if ytdlp_path.exists():
             ytdlp_path.unlink()
         shutil.move(tmp_path, str(ytdlp_path))
-
         if progress_callback:
             progress_callback(100, "yt-dlp обновлен!")
         return True
@@ -102,8 +99,7 @@ def update_ytdlp(
         progress_callback(0, "Проверка обновлений...")
     try:
         req = urllib.request.Request(
-            YTDLP_VERSION_URL,
-            headers={"User-Agent": "Mozilla/5.0"},
+            YTDLP_VERSION_URL, headers={"User-Agent": "Mozilla/5.0"}
         )
         with urllib.request.urlopen(req, timeout=10) as response:
             data = json.loads(response.read().decode())
@@ -121,8 +117,7 @@ def update_ytdlp(
             True,
             f"yt-dlp обновлен: {current_version or 'не установлен'} → {new_version}",
         )
-    else:
-        return False, "Не удалось скачать yt-dlp"
+    return False, "Не удалось скачать yt-dlp"
 
 
 def _parse_progress_line(line: str) -> Optional[tuple[float, str, str]]:
@@ -157,12 +152,12 @@ class StderrCollector:
     def __init__(self, progress_callback: Optional[Callable[[int, int, str], None]]):
         self.progress_callback = progress_callback
         self.lines: list[str] = []
+        self.last_activity = time.monotonic()
 
     def run(self, process: subprocess.Popen):
         try:
-            for line in iter(process.stderr.readline, ""):
-                if not line:
-                    break
+            for line in iter(process.stdout.readline, ""):
+                self.last_activity = time.monotonic()
                 line = line.strip()
                 if not line:
                     continue
@@ -178,15 +173,15 @@ class StderrCollector:
         except Exception:
             pass
         finally:
-            if process.stderr:
+            if process.stdout:
                 try:
-                    process.stderr.close()
+                    process.stdout.close()
                 except Exception:
                     pass
 
-    def get_error_summary(self, max_lines: int = 5) -> str:
+    def get_error_summary(self, max_lines: int = 3) -> str:
         if not self.lines:
-            return "yt-dlp не вывел никакой информации об ошибке"
+            return "yt-dlp не вывел информации"
         error_lines = [l for l in self.lines if "ERROR:" in l or "error:" in l.lower()]
         if error_lines:
             return "; ".join(error_lines[-max_lines:])
@@ -198,13 +193,21 @@ def _build_cmd(url: str, tmpdir: str, verbose: bool = False) -> list[str]:
     cmd = [
         str(get_ytdlp_path()),
         "--no-playlist",
-        # ОПТИМИЗАЦИЯ: Скачиваем 720p вместо 1080p для ускорения
         "--format",
         "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best",
         "--merge-output-format",
         "mp4",
-        "--no-mtime",  # Не менять дату создания файла (ускоряет запись на Windows)
+        "--no-mtime",
         "--no-warnings",
+        "--socket-timeout",
+        "15",
+        "--newline",
+        "--retries",
+        "10",
+        "--fragment-retries",
+        "10",
+        "--concurrent-fragments",
+        "4",
         "--output",
         outtmpl,
         "--user-agent",
@@ -216,22 +219,15 @@ def _build_cmd(url: str, tmpdir: str, verbose: bool = False) -> list[str]:
     return cmd
 
 
-def _is_live_stream(url: str) -> bool:
-    """Проверяет, является ли ссылка live-стримом."""
-    return "/live/" in url or "live" in url.lower()
-
-
 def _check_video_info(url: str) -> tuple[bool, str, Optional[str]]:
-    """
-    Проверяет информацию о видео через --dump-json.
-    Возвращает (is_live, title, error).
-    """
     ytdlp_path = get_ytdlp_path()
     try:
         cmd = [
             str(ytdlp_path),
             "--dump-json",
             "--no-playlist",
+            "--socket-timeout",
+            "10",
             url,
         ]
         result = subprocess.run(
@@ -240,24 +236,22 @@ def _check_video_info(url: str) -> tuple[bool, str, Optional[str]]:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=60,  # Увеличено с 30 до 60
+            timeout=15,
         )
         if result.returncode == 0:
             info = json.loads(result.stdout)
-            is_live = info.get("is_live", False)
-            title = info.get("title", "Без названия")
-            return is_live, title, None
+            return info.get("is_live", False), info.get("title", "Без названия"), None
         else:
             return False, "", result.stderr.strip()
     except subprocess.TimeoutExpired:
-        return False, "", "Превышено время ожидания при проверке видео"
+        return False, "", "Таймаут при проверке видео"
     except Exception as e:
         return False, "", str(e)
 
 
 def is_video_too_long(url: str, max_duration_seconds: int = 1800) -> tuple[bool, str]:
     """
-    Быстро проверяет, является ли видео слишком длинным (> 30 минут по умолчанию).
+    Быстро проверяет, является ли видео слишком длинным (> 30 минут по умолчанию) или прямым эфиром.
     Возвращает (True, "причина"), если видео нужно пропустить.
     Возвращает (False, ""), если видео короткое и его можно качать.
     """
@@ -302,48 +296,63 @@ def _run_ytdlp(
     cmd: list[str],
     progress_callback: Optional[Callable[[int, int, str], None]],
     timeout_callback: Optional[Callable[[int], None]] = None,
-    timeout: int = DOWNLOAD_TIMEOUT,
+    timeout: int = 300,  # не используется, оставлен для совместимости
+    check_cancel: Optional[Callable[[], None]] = None,
 ) -> tuple[int, StderrCollector]:
-    """Запускает yt-dlp и возвращает (код возврата, коллектор stderr).
-    timeout_callback(seconds_remaining) вызывается каждые 15 секунд, пока процесс жив."""
+    IDLE_LIMIT = 180  # сек без единой строки от yt-dlp
+    MAX_TOTAL = 4 * 3600  # страховка на всё скачивание
+
     process = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
         text=True,
         encoding="utf-8",
         errors="replace",
         bufsize=1,
+        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
     )
     collector = StderrCollector(progress_callback)
     stderr_thread = threading.Thread(target=collector.run, args=(process,), daemon=True)
     stderr_thread.start()
 
-    remaining = timeout
-    last_timeout_report = -1
+    started = time.monotonic()
+    last_report = 0.0
 
     while True:
+        # 1. Проверка отмены (кнопка "Стоп")
+        if check_cancel is not None:
+            try:
+                check_cancel()
+            except Exception:
+                process.kill()
+                process.wait()
+                stderr_thread.join(timeout=1)
+                collector.lines.append("ERROR: Скачивание прервано пользователем")
+                return -2, collector
+
+        # 2. Процесс завершился сам
         if process.poll() is not None:
             break
 
-        remaining -= 1
-
-        if remaining <= 0:
+        # 3. Таймер по неактивности и общий лимит
+        now = time.monotonic()
+        idle = now - collector.last_activity
+        if idle > IDLE_LIMIT or now - started > MAX_TOTAL:
             process.kill()
             process.wait()
-            stderr_thread.join(timeout=5)
-            collector.lines.append(
-                f"ERROR: Превышено время ожидания ({timeout} секунд)"
-            )
+            stderr_thread.join(timeout=1)
+            collector.lines.append("ERROR: Превышено время ожидания (нет прогресса)")
             return -1, collector
 
-        if timeout_callback and (last_timeout_report == -1 or remaining % 15 == 0):
-            timeout_callback(remaining)
-            last_timeout_report = remaining
+        # 4. Сообщение в журнал: только если yt-dlp молчит, и не чаще раза в 15 сек
+        if timeout_callback and idle > 15 and now - last_report >= 15:
+            timeout_callback(int(IDLE_LIMIT - idle))
+            last_report = now
 
-        time.sleep(1)
+        time.sleep(1.0)
 
-    stderr_thread.join(timeout=5)
+    stderr_thread.join(timeout=1)
     return process.returncode, collector
 
 
@@ -354,6 +363,7 @@ def download_video(
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
     timeout_callback: Optional[Callable[[int], None]] = None,
     skip_live: bool = True,
+    check_cancel: Optional[Callable[[], None]] = None,  # <-- ДОБАВЛЯЕМ СЮДА
 ) -> tuple[Optional[str], Optional[str]]:
     ytdlp_path = get_ytdlp_path()
     if not ytdlp_path.exists():
@@ -361,71 +371,90 @@ def download_video(
 
     try:
         test = subprocess.run(
-            [str(ytdlp_path), "--version"],
-            capture_output=True,
-            text=True,
-            timeout=10,
+            [str(ytdlp_path), "--version"], capture_output=True, text=True, timeout=10
         )
         if test.returncode != 0:
             return None, f"yt-dlp.exe не запускается: {test.stderr.strip()}"
     except Exception as e:
         return None, f"Не удалось запустить yt-dlp.exe: {e}"
 
-    sys.stderr.write(f"[ytdlp] Проверяю информацию о видео: {url}\n")
+    sys.stderr.write(f"[ytdlp] Проверяю видео: {url}\n")
     sys.stderr.flush()
 
     is_live, title, check_error = _check_video_info(url)
 
+    # === КРИТИЧЕСКИ ВАЖНОЕ ИСПРАВЛЕНИЕ ===
+    # Если проверка выдала ошибку, МГНОВЕННО прерываем функцию.
+    # Мы не тратим 5 минут на попытку скачать заведомо битую ссылку.
     if check_error:
-        sys.stderr.write(f"[ytdlp] Ошибка при проверке: {check_error}\n")
-        sys.stderr.flush()
+        if "Private" in check_error or "sign in" in check_error.lower():
+            clean_err = "Видео приватное или требует авторизации"
+        elif "403" in check_error or "Forbidden" in check_error:
+            clean_err = "Доступ запрещен (видео удалено или заблокировано)"
+        elif "404" in check_error or "Not Found" in check_error:
+            clean_err = "Видео не найдено или удалено"
+        elif "Таймаут" in check_error:
+            clean_err = "Таймаут проверки (возможно, это плейлист или пост)"
+        else:
+            clean_err = f"Недоступно: {check_error[:80]}"
 
-    if is_live:
-        sys.stderr.write(f"[ytdlp] Обнаружен LIVE-стрим: {title or 'Без названия'}\n")
+        sys.stderr.write(f"[ytdlp] ⏭️ Пропуск: {clean_err}\n")
         sys.stderr.flush()
+        return None, clean_err  # <-- Возвращаем понятное сообщение
 
-        if skip_live:
-            sys.stderr.write(
-                f"[ytdlp] Пропускаю live-стрим (включена опция skip_live)\n"
-            )
-            sys.stderr.flush()
-            return None, "Live-стрим пропущен"
-
-        sys.stderr.write(f"[ytdlp] Скачиваю live-стрим с ограничением...\n")
+    if is_live and skip_live:
+        sys.stderr.write("[ytdlp] ⏭️ Пропускаю live-стрим\n")
         sys.stderr.flush()
+        return None, "Live-стрим пропущен"
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        sys.stderr.write(f"[ytdlp] Начинаю скачивание...\n")
+        sys.stderr.write("[ytdlp] Начинаю скачивание...\n")
         sys.stderr.flush()
 
         cmd = _build_cmd(url, tmpdir, verbose=False)
 
+        # ПЕРЕДАЕМ check_cancel ВНУТРЬ
         returncode, collector = _run_ytdlp(
-            cmd, progress_callback, timeout_callback, timeout=DOWNLOAD_TIMEOUT
+            cmd,
+            progress_callback,
+            timeout_callback,
+            timeout=300,
+            check_cancel=check_cancel,
         )
+
+        # Если код -2, значит это отмена пользователя. Пробрасываем исключение дальше!
+        if returncode == -2:
+            from core.common import Cancelled
+
+            raise Cancelled()
 
         if returncode != 0:
             error_summary = collector.get_error_summary()
             if "ERROR" not in error_summary and "error" not in error_summary.lower():
-                sys.stderr.write(
-                    f"[ytdlp] Первая попытка не дала информации, пробую --verbose\n"
-                )
-                sys.stderr.flush()
                 cmd_verbose = _build_cmd(url, tmpdir, verbose=True)
                 returncode_v, collector_v = _run_ytdlp(
-                    cmd_verbose,
-                    None,
-                    None,
-                    timeout=300,  # Увеличено с 60 до 300
+                    cmd_verbose, None, None, timeout=60
                 )
                 if returncode_v != 0:
                     collector = collector_v
 
         if returncode != 0:
-            error_msg = collector.get_error_summary(max_lines=5)
-            sys.stderr.write(f"[ytdlp] Ошибка: {error_msg}\n")
+            raw_error = collector.get_error_summary(max_lines=3)
+
+            if "Private video" in raw_error or "sign in" in raw_error.lower():
+                clean_error = "Видео приватное или требует авторизации"
+            elif "403" in raw_error or "Forbidden" in raw_error:
+                clean_error = "Доступ запрещен (видео удалено или заблокировано)"
+            elif "404" in raw_error or "Not Found" in raw_error:
+                clean_error = "Видео не найдено или удалено"
+            elif "Превышено время ожидания" in raw_error:
+                clean_error = "Таймаут (YouTube блокирует или режет скорость)"
+            else:
+                clean_error = raw_error[:100]
+
+            sys.stderr.write(f"[ytdlp] ❌ Ошибка: {clean_error}\n")
             sys.stderr.flush()
-            return None, f"yt-dlp вернул код {returncode}: {error_msg}"
+            return None, clean_error  # <-- Возвращаем понятное сообщение
 
         downloaded_file = None
         for name in os.listdir(tmpdir):
@@ -444,23 +473,18 @@ def download_video(
         if not title:
             video_title = "Без названия"
             try:
-                info_cmd = [
-                    str(ytdlp_path),
-                    "--dump-json",
-                    "--no-playlist",
-                    url,
-                ]
                 info_result = subprocess.run(
-                    info_cmd,
+                    [str(ytdlp_path), "--dump-json", "--no-playlist", url],
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=30,
+                    timeout=15,
                 )
                 if info_result.returncode == 0:
-                    info = json.loads(info_result.stdout)
-                    video_title = info.get("title", "Без названия")
+                    video_title = json.loads(info_result.stdout).get(
+                        "title", "Без названия"
+                    )
             except Exception:
                 pass
         else:
@@ -478,6 +502,6 @@ def download_video(
         shutil.move(downloaded_file, str(final_path))
         navigator_title = f"YouTube видео. {video_title}"
 
-        sys.stderr.write(f"[ytdlp] Успешно скачано: {final_filename}\n")
+        sys.stderr.write(f"[ytdlp] Успешно: {final_filename}\n")
         sys.stderr.flush()
         return str(final_path), navigator_title

@@ -61,7 +61,6 @@ class SettingsDialog(QDialog):
         self.change_folder_btn.clicked.connect(self._on_change_folder)
         folder_row.addWidget(self.change_folder_btn)
 
-        # Кнопка-ссылка для открытия текущей папки в проводнике (эффект матового стекла)
         self.open_folder_btn = QPushButton("Не задана")
         self.open_folder_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.open_folder_btn.setToolTip("Открыть папку в проводнике")
@@ -95,18 +94,14 @@ class SettingsDialog(QDialog):
         folder_row.addStretch(1)
         layout.addLayout(folder_row)
 
-        # --- НОВАЯ ПОДСКАЗКА: показывает итоговый путь сохранения ---
         self.path_hint = QLabel()
         self.path_hint.setProperty("role", "muted")
         self.path_hint.setWordWrap(True)
-        self.path_hint.setTextFormat(
-            Qt.TextFormat.RichText
-        )  # <-- ДОБАВЛЕНО: явно включаем HTML
+        self.path_hint.setTextFormat(Qt.TextFormat.RichText)
         layout.addWidget(self.path_hint)
-        # ---------------------------------------------------------------
-        # -----------------------------------------------
 
         layout.addSpacing(12)
+
         switch = QPushButton("Сменить профиль")
         switch.clicked.connect(self._on_switch)
         layout.addWidget(switch)
@@ -124,14 +119,33 @@ class SettingsDialog(QDialog):
         layout.addSpacing(6)
         layout.addLayout(buttons)
 
-        # Инициализируем отображение текущей папки и подсказки при открытии окна
         self._update_folder_button()
         self._update_path_hint()
+
+    def _check_downloading(self):
+        """
+        Проверяет, идет ли скачивание в главном окне.
+        Если да, показывает предупреждение и возвращает True.
+        Это предотвращает закрытие окна настроек и выполнение действия.
+        """
+        parent = self.parent()
+        if parent and getattr(parent, "downloading", False):
+            QMessageBox.information(
+                self,
+                "Настройки",
+                "Сначала остановите скачивание, чтобы изменить настройки.",
+            )
+            return True
+        return False
 
     def _on_theme(self, index):
         self.theme_changed.emit(self.theme.itemData(index))
 
     def _on_change_folder(self):
+        # БЛОКИРОВКА: Если идет скачивание, прерываем выполнение
+        if self._check_downloading():
+            return
+
         profile = getattr(self.parent(), "profile", None)
         current_dir = profile.get("out_dir", "") if profile else ""
 
@@ -143,7 +157,6 @@ class SettingsDialog(QDialog):
         if not folder:
             return
 
-        # Предупреждение о том, что папка профиля не будет создаваться автоматически
         warning = QMessageBox(self)
         warning.setWindowTitle("Папка сохранения")
         warning.setIcon(QMessageBox.Icon.Warning)
@@ -165,10 +178,9 @@ class SettingsDialog(QDialog):
 
         self.default_folder_changed.emit(folder)
         self._update_folder_button(folder)
-        self._update_path_hint(folder)  # <-- Обновляем подсказку сразу после выбора
+        self._update_path_hint(folder)
 
     def _on_open_folder(self):
-        """Открывает текущую папку в проводнике или показывает toast, если папки нет."""
         from pathlib import Path
 
         profile = getattr(self.parent(), "profile", None)
@@ -178,7 +190,7 @@ class SettingsDialog(QDialog):
             Toast(
                 self,
                 "Папка не задана. Выберите папку сохранения.",
-                anchor_widget=self.open_folder_btn,  # <-- передаём кнопку
+                anchor_widget=self.open_folder_btn,
             ).show_toast()
             return
 
@@ -188,14 +200,13 @@ class SettingsDialog(QDialog):
                 "Такой папки нет. Скачайте какой-нибудь канал, "
                 "и папка создастся автоматически.",
                 duration=3500,
-                anchor_widget=self.open_folder_btn,  # <-- передаём кнопку
+                anchor_widget=self.open_folder_btn,
             ).show_toast()
             return
 
         QDesktopServices.openUrl(QUrl.fromLocalFile(folder_path))
 
     def _update_folder_button(self, new_folder=None):
-        """Обновляет текст кнопки с путём к папке и её активность."""
         profile = getattr(self.parent(), "profile", None)
         folder_path = new_folder or (profile.get("out_dir", "") if profile else "")
 
@@ -207,16 +218,13 @@ class SettingsDialog(QDialog):
             self.open_folder_btn.setEnabled(True)
 
     def _update_path_hint(self, new_folder=None):
-        """Обновляет текстовую подсказку о том, как будут сохраняться посты."""
         profile = getattr(self.parent(), "profile", None)
         if not profile:
             self.path_hint.setText("")
             return
 
-        # Если пользователь только что выбрал новую папку, временно подставляем её,
-        # чтобы подсказка обновилась мгновенно (до сохранения в settings)
         if new_folder:
-            profile = dict(profile)  # копия, чтобы не менять оригинал
+            profile = dict(profile)
             profile["out_dir"] = new_folder
 
         settings = getattr(self.parent(), "settings", None)
@@ -224,7 +232,6 @@ class SettingsDialog(QDialog):
             self.path_hint.setText("")
             return
 
-        # Получаем реальную папку, куда будут сохраняться каналы
         base_dir = profile_out_dir(settings, profile)
 
         self.path_hint.setText(
@@ -232,9 +239,17 @@ class SettingsDialog(QDialog):
         )
 
     def _on_switch(self):
+        # БЛОКИРОВКА: Если идет скачивание, прерываем выполнение
+        if self._check_downloading():
+            return
+
         self.switch_requested.emit()
         self.accept()
 
     def _on_logout(self):
+        # БЛОКИРОВКА: Если идет скачивание, прерываем выполнение
+        if self._check_downloading():
+            return
+
         self.logout_requested.emit()
         self.accept()

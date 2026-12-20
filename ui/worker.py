@@ -1,3 +1,5 @@
+# Файл: ui/worker.py
+
 from asyncio import new_event_loop, run_coroutine_threadsafe, set_event_loop
 from contextlib import suppress
 from threading import Thread

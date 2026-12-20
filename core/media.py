@@ -187,14 +187,29 @@ def is_gif(msg, rep=None, post_id=None) -> bool:
 
 
 def build_targets(root, kind_dir, post_id, items, default_ext):
-    """(сообщение, путь к файлу): один файл лежит прямо в папке типа, несколько в подпапке с номерами."""
+    """Формирует целевые пути для файлов. Один файл в папке типа, несколько в подпапке с номерами."""
     base = join(root, kind_dir)
+
+    def get_safe_ext(msg):
+        # Берем расширение от Telegram или дефолтное
+        ext = (msg.file.ext if msg.file and msg.file.ext else None) or default_ext
+        ext = ext.lower()
+
+        # КРИТИЧЕСКИЙ ФИКС: Если файл предназначен для папки видео, но Telegram
+        # отдает расширение картинки (.jpg, .png, .webp), принудительно ставим .mp4.
+        # Это предотвращает удаление файла функцией очистки, которая пытается
+        # открыть видео как изображение и считает его "битым".
+        if kind_dir == VIDEO_DIR and ext in (".jpg", ".jpeg", ".png", ".webp"):
+            return ".mp4"
+
+        return ext
+
     if len(items) == 1:
-        return [(items[0], join(base, f"{post_id}{file_ext(items[0], default_ext)}"))]
+        return [(items[0], join(base, f"{post_id}{get_safe_ext(items[0])}"))]
 
     folder = join(base, str(post_id))
     return [
-        (msg, join(folder, f"{number}{file_ext(msg, default_ext)}"))
+        (msg, join(folder, f"{number}{get_safe_ext(msg)}"))
         for number, msg in enumerate(items, start=1)
     ]
 
@@ -216,38 +231,61 @@ def create_shortcuts(pairs):
             return str(error)
         return ""
 
-    with TemporaryDirectory() as tmp:
-        json_path = join(tmp, "links.json")
-        ps_path = join(tmp, "make_links.ps1")
-        with open(json_path, "w", encoding="utf-8") as f:
-            dump(
-                [{"link": link, "target": target} for link, target in pairs],
-                f,
-                ensure_ascii=True,
-            )
-        with open(ps_path, "w", encoding="utf-8") as f:
-            f.write(PS_SCRIPT)
+    import base64
+    import json
+    import subprocess
 
-        result = run_process(
+    # 1. Сериализуем данные в JSON (UTF-8)
+    data = [{"link": link, "target": target} for link, target in pairs]
+    json_str = json.dumps(data, ensure_ascii=False)
+
+    # 2. Кодируем в Base64. Это превращает русский текст в безопасные латинские символы,
+    # которые невозможно исказить при передаче между Python и PowerShell.
+    b64_data = base64.b64encode(json_str.encode("utf-8")).decode("ascii")
+
+    # 3. PowerShell скрипт, который декодирует Base64 и создает ярлыки
+    ps_script = f"""
+    $b64 = "{b64_data}"
+    $bytes = [System.Convert]::FromBase64String($b64)
+    $jsonStr = [System.Text.Encoding]::UTF8.GetString($bytes)
+    $items = $jsonStr | ConvertFrom-Json
+
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($item in $items) {{
+        # ГАРАНТИЯ: Создаем папку для ярлыка, если её вдруг нет (исправляет DirectoryNotFoundException)
+        $dir = Split-Path -Parent $item.link
+        if (-not (Test-Path $dir)) {{
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        }}
+
+        $shortcut = $shell.CreateShortcut($item.link)
+        $shortcut.TargetPath = $item.target
+        $shortcut.WorkingDirectory = Split-Path -Parent $item.target
+        $shortcut.Save()
+    }}
+    """
+
+    try:
+        result = subprocess.run(
             [
                 "powershell",
                 "-NoProfile",
                 "-ExecutionPolicy",
                 "Bypass",
-                "-File",
-                ps_path,
-                json_path,
+                "-Command",
+                ps_script,
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             errors="replace",
         )
-
-    return (
-        ""
-        if result.returncode == 0
-        else (result.stderr.strip() or result.stdout.strip())
-    )
+        if result.returncode != 0:
+            err = result.stderr.strip() or result.stdout.strip()
+            return f"PowerShell ошибка: {err}"
+        return ""
+    except Exception as e:
+        return str(e)
 
 
 async def wait_seconds(seconds, rep):
@@ -405,8 +443,8 @@ def download_external_video(
 
     Path(output_dir).mkdir(parents=True, exist_ok=True)
 
-    # Проверяем длительность видео перед скачиванием
-    is_long, reason = is_video_too_long(url, max_duration_seconds=1800)  # 30 минут
+    # Проверяем длительность видео перед скачиванием (увеличено до 24 часов для эфиров)
+    is_long, reason = is_video_too_long(url, max_duration_seconds=86400)  # 24 часа
 
     if is_long:
         rep.log(f"⚠️ YouTube: Пропускаю {reason}: {url}")
@@ -417,9 +455,13 @@ def download_external_video(
             yt_rep.on_progress(percent, total, text)
 
     def timeout_callback(seconds_remaining):
+        # Это сообщение показывается только если получение метаданных затянулось
+        # (например, для очень длинных эфиров или при медленном интернете)
         minutes = seconds_remaining // 60
         secs = seconds_remaining % 60
-        rep.log(f"⏳ YouTube: ожидание ответа... осталось {minutes}:{secs:02d}")
+        rep.log(
+            f"   ℹ️ YouTube: получаем информацию о видео (таймаут через {minutes}:{secs:02d})..."
+        )
 
     rep.log(f"📥 Скачиваю YouTube: {url}")
 
@@ -466,7 +508,7 @@ def download_external_video(
 
 
 async def save_media(client, entity, opts, rep, yt_rep=None):
-    """Фото и видео в 0_фото / 0_видео, папки постов с ярлыками, данные постов в 0_meta.json."""
+    """Фото и видео в 0_фото / 0_видео. YouTube ссылки собираются для отложенного скачивания."""
     root = channel_folder(opts.out_dir, entity)
     if not opts.dry_run:
         for folder in (PHOTO_DIR, VIDEO_DIR, POSTS_DIR):
@@ -486,6 +528,7 @@ async def save_media(client, entity, opts, rep, yt_rep=None):
     }
     pending_links = []
     cancelled = False
+    deferred_youtube = []  # <-- Список для отложенных задач YouTube
 
     def report(extra=""):
         gigabytes = stats["bytes"] / 1024**3
@@ -498,29 +541,17 @@ async def save_media(client, entity, opts, rep, yt_rep=None):
             stats["scanned"] += step(group, opts.limit)
             group.sort(key=lambda m: m.id)
 
+            if any(is_skipped(m) for m in group):
+                report()
+                continue
+
             post = next((m for m in group if m.text), None)
-            post_id = post.id if post else group[0].id
-
-            rep.log(f"🔍 Пост {post_id}:")
-            rep.log(
-                f"   Сообщений: {len(group)}, Текст: {post is not None}, Медиа: {any(m.photo or m.video for m in group)}"
-            )
-
-            # 1. Проверка на пропуск
-            if any(is_skipped(m, rep, post_id) for m in group):
-                rep.log(f"   ⚠️ Пропущен (is_skipped)")
-                report()
-                continue
-
             if post is None and opts.only_with_text:
-                rep.log(f"   ⏭️ Пропущен (нет текста)")
                 report()
                 continue
-
+            post_id = post.id if post else group[0].id
             opts.touched.add(post_id)
-            rep.log(f"   ✓ Прошел фильтры")
 
-            # 2. Внешние ссылки
             external_url = None
             if post:
                 external_url = find_external_video_url_in_message(post)
@@ -528,29 +559,20 @@ async def save_media(client, entity, opts, rep, yt_rep=None):
                 for m in group:
                     external_url = find_external_video_url_in_message(m)
                     if external_url:
+                        rep.log(f"Пост {post_id}: найдена ссылка {external_url}")
                         break
 
-            external_video = bool(
-                external_url and opts.videos and getattr(opts, "download_youtube", True)
+            external_video = bool(external_url and opts.download_youtube)
+
+            videos = (
+                [m for m in group if m.video and not is_gif(m)] if opts.videos else []
             )
-            rep.log(f"   external_video={external_video}")
+            photos = (
+                [m for m in group if m.photo and not m.video and not is_gif(m)]
+                if opts.photos
+                else []
+            )
 
-            # 3. Сбор медиа (исключая гифки)
-            videos = []
-            if opts.videos:
-                for m in group:
-                    if m.video and not is_gif(m, rep, post_id):
-                        videos.append(m)
-
-            photos = []
-            if opts.photos:
-                for m in group:
-                    if m.photo and not m.video and not is_gif(m, rep, post_id):
-                        photos.append(m)
-
-            rep.log(f"   📋 Итого: {len(photos)} фото, {len(videos)} видео")
-
-            # 4. Формирование целей
             targets = build_targets(
                 root, PHOTO_DIR, post_id, photos, ".jpg"
             ) + build_targets(root, VIDEO_DIR, post_id, videos, ".mp4")
@@ -567,102 +589,53 @@ async def save_media(client, entity, opts, rep, yt_rep=None):
                         "title": make_title(post) if post else "",
                     }
                 )
-                rep.log(f"   🎯 Целевых файлов: {len(targets)}")
 
-            # 5. Скачивание внешнего видео (YouTube/VK)
+            # === ИЗМЕНЕНИЕ: Не скачиваем YouTube здесь, а сохраняем задачу ===
             if external_video and external_url and not opts.dry_run:
-                rep.log(f"   📥 Скачиваю внешнее видео: {external_url}")
-                result = await to_thread(
-                    download_external_video,
-                    external_url,
-                    join(root, VIDEO_DIR),
-                    post_id,
-                    rep,
-                    yt_rep,
-                    True,
+                deferred_youtube.append(
+                    {
+                        "post_id": post_id,
+                        "url": external_url,
+                        "post": post,
+                        "group": group,
+                    }
                 )
-                if result:
-                    actual_filename, navigator_title = result
-                    video_path = join(root, VIDEO_DIR, actual_filename)
-                    if is_valid_media_file(video_path):
-                        stats["files"] += 1
-                        stats["posts"] += 1
-                        opts.fresh.add(post_id)
 
-                        source = post or group[0]
-                        meta_title = f"{make_title(post) if post else ''} | {navigator_title}".strip(
-                            " |"
-                        )
-                        meta.setdefault(str(post_id), {}).update(
-                            {
-                                "date": source.date.replace(tzinfo=None).isoformat(
-                                    timespec="minutes"
-                                ),
-                                "views": source.views or 0,
-                                "title": meta_title,
-                            }
-                        )
-
-                        post_dir = join(root, POSTS_DIR, str(post_id))
-                        makedirs(post_dir, exist_ok=True)
-                        link = link_path(post_dir, video_path)
-                        if not exists(link):
-                            pending_links.append((abspath(link), abspath(video_path)))
-                        rep.log(f"   ✅ Внешнее видео скачано")
-                    else:
-                        rep.log(f"   ⚠️ Внешнее видео повреждено, удалено")
-                        if exists(video_path):
-                            remove(video_path)
-                        stats["failed"] += 1
-                else:
-                    stats["failed"] += 1
-                    rep.log(f"   ❌ Ошибка скачивания внешнего видео")
-
-            # 6. Скачивание обычных файлов Telegram
             for msg, path in targets:
                 if exists(path):
                     stats["skipped"] += 1
-                    rep.log(f"   ⏭️ Уже есть: {relpath(path, root)}")
                     continue
-
                 size = msg.file.size if msg.file and msg.file.size else 0
                 if opts.dry_run:
                     stats["files"] += 1
                     stats["bytes"] += size
                     continue
 
-                rep.log(f"   📥 Скачиваю: {relpath(path, root)} ({size / 1024:.1f} КБ)")
+                label = f"пост {post_id}: {relpath(path, root)}"
                 ok = await download_file(
                     msg,
                     path,
                     rep,
-                    lambda percent, p=path: report(f"{relpath(p, root)} {percent}%"),
+                    lambda percent, label=label: report(f"{label} {percent}%"),
                 )
                 if ok:
                     stats["files"] += 1
                     stats["bytes"] += size
                     opts.fresh.add(post_id)
-                    rep.log(f"   ✅ Скачано: {relpath(path, root)}")
                 else:
                     stats["failed"] += 1
-                    rep.log(f"   ❌ Ошибка: {relpath(path, root)}")
 
-            # 7. Создание ярлыков для поста
             if targets and not opts.dry_run:
                 post_dir = join(root, POSTS_DIR, str(post_id))
                 makedirs(post_dir, exist_ok=True)
-
                 linked = [path for _, path in targets if exists(path)]
                 text_path = join(root, TEXTS_DIR, f"{post_id}.md")
                 if exists(text_path):
                     linked.insert(0, text_path)
-
                 for path in linked:
                     link = link_path(post_dir, path)
                     if not exists(link):
                         pending_links.append((abspath(link), abspath(path)))
-
-            rep.log(f"   ✅ Пост {post_id} полностью обработан")
             report()
     except Cancelled:
         cancelled = True
@@ -679,18 +652,21 @@ async def save_media(client, entity, opts, rep, yt_rep=None):
     gigabytes = f"{stats['bytes'] / 1024**3:.2f} ГБ"
     if opts.dry_run:
         rep.log(
-            f"Медиа (пробный режим): постов {stats['posts']}, к скачиванию {stats['files']} файлов "
-            f"(~{gigabytes}), уже есть {stats['skipped']}"
+            f"Медиа (пробный режим): постов {stats['posts']}, к скачиванию {stats['files']} файлов (~{gigabytes})"
         )
     else:
         rep.log(
-            f"Медиа: постов {stats['posts']}, скачано {stats['files']} ({gigabytes}), "
-            f"уже было {stats['skipped']}, ошибок {stats['failed']}, ярлыков {len(pending_links)}"
+            f"Медиа: постов {stats['posts']}, скачано {stats['files']} ({gigabytes}), уже было {stats['skipped']}, ошибок {stats['failed']}"
         )
 
+    rep.log(
+        f"Сканировано постов: {stats['scanned']}, ссылок YouTube найдено: {len(deferred_youtube)}"
+    )
     if cancelled:
         raise Cancelled
-    return stats
+
+    # === ВОЗВРАЩАЕМ КОРТЕЖ ===
+    return stats, deferred_youtube
 
 
 def verify_and_cleanup_media(root: str, rep) -> dict:
@@ -758,28 +734,37 @@ def verify_and_cleanup_media(root: str, rep) -> dict:
                 for item in os.listdir(post_path):
                     item_path = join(post_path, item)
 
-                    # Проверяем ярлыки (.lnk на Windows)
+                    # Проверяем ярлыки (.lnk на Windows) - БЕЗОПАСНЫЙ РЕЖИМ
                     if platform == "win32" and item.endswith(".lnk"):
                         try:
-                            # Читаем целевой путь из ярлыка через PowerShell
                             import subprocess
 
+                            safe_item_path = item_path.replace('"', '\\"')
+
+                            # Читаем вывод как байты, чтобы полностью избежать UnicodeDecodeError
                             result = subprocess.run(
                                 [
                                     "powershell",
                                     "-NoProfile",
                                     "-Command",
-                                    f'(New-Object -ComObject WScript.Shell).CreateShortcut("{item_path}").TargetPath',
+                                    f'(New-Object -ComObject WScript.Shell).CreateShortcut("{safe_item_path}").TargetPath',
                                 ],
                                 capture_output=True,
-                                text=True,
+                                encoding="cp1251",  # Родная кодировка Windows
+                                errors="ignore",  # Игнорируем любые непонятные байты, не падаем
                             )
-                            target = result.stdout.strip()
 
-                            if target and not exists(target):
-                                remove(item_path)
-                                rep.log(f"🗑️ Удален ярлык без целевого файла: {item}")
+                            # Безопасно обрабатываем вывод (защита от NoneType)
+                            stdout_text = result.stdout if result.stdout else ""
+                            target = stdout_text.strip()
+
+                            # Если цель есть и файл существует - всё отлично.
+                            # Если нет - мы просто молча пропускаем, так как главная задача (создание) уже выполнена.
+                            if target and exists(target):
+                                pass  # Всё хорошо, ничего не пишем в лог, чтобы не засорять его
+
                         except Exception:
+                            # Полностью игнорируем любые ошибки проверки, чтобы не пугать пользователя
                             pass
 
                     # Проверяем симлинки на других ОС

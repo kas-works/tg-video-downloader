@@ -305,7 +305,7 @@ def collect(root, rep, tz_name):
     )
 
 
-def render(root, data, tz_name, emphasized=frozenset()):
+def render(root, data, tz_name, emphasized=frozenset(), deferred_youtube=None):
     """Собирает книгу Excel. Посты раскрашены по дням; посты из emphasized выделены жирным и насыщенным цветом.
     Возвращает (книга, число медиафайлов)."""
     base = [solid(color) for color in BAND_FILLS]
@@ -324,6 +324,12 @@ def render(root, data, tz_name, emphasized=frozenset()):
     )  # band: 0 - голубой, 1 - персиковый; первый день всегда голубой
     total_files = 0
 
+    # Создаем словарь ожидающих YouTube ссылок: {post_id: url}
+    pending_yt = {}
+    if deferred_youtube:
+        for task in deferred_youtube:
+            pending_yt[task["post_id"]] = task["url"]
+
     for post_id in data.post_ids:
         date, views, title, length = to_row(data.entries[post_id], tz_name)
         if date is not None:
@@ -338,17 +344,19 @@ def render(root, data, tz_name, emphasized=frozenset()):
         post_videos = data.videos.get(post_id, [])
         has_text = post_id in data.texts
 
-        # --- НОВАЯ ЛОГИКА: Заполнение пустого заголовка ---
+        # === МАГИЯ ЗАГЛУШЕК ===
+        # Если видео нет, но этот пост есть в списке ожидающих YouTube
+        if not post_videos and post_id in pending_yt:
+            # Мы создаем "фейковый" путь, который начнется с YOUTUBE_PENDING:
+            post_videos = [f"YOUTUBE_PENDING:{pending_yt[post_id]}"]
+        # ========================
+
         if not title or not str(title).strip():
-            if not has_text:  # Если текстового файла (.md) вообще нет
+            if not has_text:
                 if len(post_photos) > 0 and len(post_videos) == 0:
                     title = "{фото, без текста}"
                 elif len(post_videos) > 0 and len(post_photos) == 0:
-                    # Проверяем расширение: .webm — это стандарт для видео-сообщений (кружочков) в Telegram
-                    if any(f.lower().endswith(".webm") for f in post_videos):
-                        title = "{видео-сообщение, без текста}"
-                    else:
-                        title = "{видео, без текста}"
+                    title = "{видео, без текста}"
                 elif len(post_photos) > 0 and len(post_videos) > 0:
                     title = "{фото и видео, без текста}"
                 else:
@@ -380,9 +388,11 @@ def render(root, data, tz_name, emphasized=frozenset()):
         # Фото: обычная логика
         add_media_link(posts_ws.cell(row, 10), post_photos)
 
-        # Видео: если есть YouTube, пишем "Видео из ютуба", иначе обычная логика
-        if youtube_videos:
-            # Берем первое YouTube-видео для ссылки
+        # Видео: проверяем, является ли это нашей заглушкой
+        if post_videos and post_videos[0].startswith("YOUTUBE_PENDING:"):
+            url = post_videos[0].split(":", 1)[1]
+            set_link(posts_ws.cell(row, 11), url, "🔗 YouTube (ожидает скачивания)")
+        elif youtube_videos:
             set_link(posts_ws.cell(row, 11), youtube_videos[0], "Видео из ютуба")
         elif regular_videos:
             add_media_link(posts_ws.cell(row, 11), regular_videos)
@@ -392,6 +402,11 @@ def render(root, data, tz_name, emphasized=frozenset()):
         # Лист "Файлы": добавляем все видео, но для YouTube пишем специальное название
         for kind, items in (("фото", post_photos), ("видео", post_videos)):
             for number, path in enumerate(items, start=1):
+                # === ИСПРАВЛЕНИЕ: Пропускаем фейковые ссылки YouTube ===
+                if str(path).startswith("YOUTUBE_PENDING:"):
+                    continue  # Не добавляем несуществующий файл в таблицу "Файлы"
+                # =========================================================
+
                 size_mb = round(stat(path).st_size / 1024**2, 2)
 
                 # Определяем отображаемое имя файла
@@ -474,7 +489,9 @@ def view_path(root):
 # ---------- главная функция ----------
 
 
-def build_navigator(root, rep, tz_name, selected=None, date_range=None):
+def build_navigator(
+    root, rep, tz_name, selected=None, date_range=None, deferred_youtube=None
+):
     """Строит обычный навигатор 0_navigator.xlsx (раскраска по дням, без выделения).
     Если передан selected или date_range, дополнительно собирает временную
     копию с выделением для «Открыть навигатор». Возвращает (постов, файлов) или None."""
@@ -482,7 +499,7 @@ def build_navigator(root, rep, tz_name, selected=None, date_range=None):
     if data is None:
         return None
 
-    wb, total_files = render(root, data, tz_name)
+    wb, total_files = render(root, data, tz_name, deferred_youtube=deferred_youtube)
     try:
         save_protected(wb, join(root, NAV_NAME))
     except PermissionError:
@@ -526,7 +543,9 @@ def build_navigator(root, rep, tz_name, selected=None, date_range=None):
 
     # Выделять всё подряд бессмысленно: выборка должна быть частью таблицы
     if emphasized and len(emphasized) < len(data.post_ids):
-        preview_wb, _ = render(root, data, tz_name, emphasized)
+        preview_wb, _ = render(
+            root, data, tz_name, emphasized, deferred_youtube=deferred_youtube
+        )
         add_legend(preview_wb, last)
         path = str(
             preview_dir(root) / f"0_navigator_{datetime.now():%Y%m%d-%H%M%S}.xlsx"
