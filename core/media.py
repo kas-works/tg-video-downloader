@@ -127,7 +127,7 @@ def clean_url(url: str) -> str:
     return url
 
 
-MAX_RETRIES = 3
+MAX_RETRIES = 6
 
 PS_SCRIPT = """
 $items = Get-Content -Raw -LiteralPath $args[0] | ConvertFrom-Json
@@ -297,6 +297,10 @@ async def wait_seconds(seconds, rep):
 
 async def download_file(msg, target, rep, on_percent):
     """Качает в .part и переименовывает после завершения. True при успехе."""
+    from asyncio import TimeoutError as AsyncioTimeoutError
+
+    from telethon.errors import FloodWaitError
+
     makedirs(dirname(target), exist_ok=True)
     tmp = f"{target}.part"
 
@@ -304,21 +308,12 @@ async def download_file(msg, target, rep, on_percent):
         rep.check()  # остановка посреди файла
         on_percent(received * 100 // total if total else 0)
 
-    for _ in range(MAX_RETRIES):
+    last_error = None
+    for attempt in range(MAX_RETRIES):
         if exists(tmp):
             remove(tmp)
         try:
             await msg.download_media(file=tmp, progress_callback=callback)
-
-            # Проверяем валидность файла перед переименованием
-            if not is_valid_media_file(tmp):
-                rep.log(
-                    f"⚠️ Файл поврежден или имеет неподдерживаемый формат: {relpath(target)}"
-                )
-                if exists(tmp):
-                    remove(tmp)
-                return False
-
             replace_file(tmp, target)
             return True
         except Cancelled:
@@ -326,11 +321,30 @@ async def download_file(msg, target, rep, on_percent):
                 remove(tmp)
             raise
         except FloodWaitError as error:
-            rep.log(f"Telegram просит подождать {error.seconds} с, жду...")
+            rep.log(f"⏳ Telegram просит подождать {error.seconds} с, жду...")
             await wait_seconds(error.seconds, rep)
+            last_error = f"FloodWait: {error.seconds}с"
+        except (TimeoutError, AsyncioTimeoutError) as error:
+            # === НОВОЕ: Обрабатываем таймауты отдельно ===
+            wait_time = 2**attempt  # Экспоненциальная задержка: 1, 2, 4, 8, 16, 32 сек
+            rep.log(
+                f"⏳ Таймаут Telegram (попытка {attempt + 1}/{MAX_RETRIES}), жду {wait_time}с..."
+            )
+            await wait_seconds(wait_time, rep)
+            last_error = "TimeoutError"
         except Exception as error:
-            rep.log(f"Не удалось скачать {relpath(target)}: {error}")
-            break
+            last_error = str(error)
+            if attempt < MAX_RETRIES - 1:
+                wait_time = 2**attempt
+                rep.log(
+                    f"⚠️ Ошибка скачивания (попытка {attempt + 1}/{MAX_RETRIES}): {last_error[:50]}, жду {wait_time}с..."
+                )
+                await wait_seconds(wait_time, rep)
+            else:
+                rep.log(
+                    f"❌ Не удалось скачать {relpath(target)} после {MAX_RETRIES} попыток: {last_error[:80]}"
+                )
+                break
 
     if exists(tmp):
         remove(tmp)
@@ -625,17 +639,37 @@ async def save_media(client, entity, opts, rep, yt_rep=None):
                 else:
                     stats["failed"] += 1
 
-            if targets and not opts.dry_run:
+            # === СОЗДАЕМ ЯРЛЫКИ ДЛЯ ВСЕХ ТИПОВ МЕДИА ===
+            if not opts.dry_run:
                 post_dir = join(root, POSTS_DIR, str(post_id))
                 makedirs(post_dir, exist_ok=True)
-                linked = [path for _, path in targets if exists(path)]
+
+                # Собираем все файлы, которые нужно добавить в ярлыки
+                linked = []
+
+                # 1. Текст поста (если есть)
                 text_path = join(root, TEXTS_DIR, f"{post_id}.md")
                 if exists(text_path):
-                    linked.insert(0, text_path)
-                for path in linked:
-                    link = link_path(post_dir, path)
-                    if not exists(link):
-                        pending_links.append((abspath(link), abspath(path)))
+                    linked.append(text_path)
+
+                # 2. Фото и видео из Telegram (если есть)
+                if targets:
+                    linked.extend([path for _, path in targets if exists(path)])
+
+                # Создаем ярлыки для всех найденных файлов
+                if linked:
+                    for path in linked:
+                        link = link_path(post_dir, path)
+                        if not exists(link):
+                            pending_links.append((abspath(link), abspath(path)))
+
+                    rep.log(
+                        f"  📁 Пост {post_id}: подготовлено {len(linked)} ярлыков (текст + медиа)"
+                    )
+                else:
+                    rep.log(f"  ⚠️ Пост {post_id}: нет файлов для создания ярлыков")
+            # =================================================
+
             report()
     except Cancelled:
         cancelled = True
@@ -644,10 +678,16 @@ async def save_media(client, entity, opts, rep, yt_rep=None):
             save_meta(meta_path, meta)
 
     if pending_links and not opts.dry_run:
-        rep.log(f"Создаю ярлыки: {len(pending_links)}...")
+        rep.log(f"🔗 Создаю ярлыки для Этапа 2: {len(pending_links)}...")
         error = await to_thread(create_shortcuts, pending_links)
         if error:
-            rep.log(f"Ярлыки созданы с ошибкой: {error}")
+            rep.log(f"⚠️ Ошибка создания ярлыков: {error}")
+        else:
+            rep.log(f"✅ Все {len(pending_links)} ярлыков успешно созданы")
+    else:
+        rep.log(
+            f"ℹ️ Ярлыков для создания нет (pending_links={len(pending_links)}, dry_run={opts.dry_run})"
+        )
 
     gigabytes = f"{stats['bytes'] / 1024**3:.2f} ГБ"
     if opts.dry_run:

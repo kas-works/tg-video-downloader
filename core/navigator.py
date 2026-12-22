@@ -390,12 +390,20 @@ def render(root, data, tz_name, emphasized=frozenset(), deferred_youtube=None):
 
         # Видео: проверяем, является ли это нашей заглушкой
         if post_videos and post_videos[0].startswith("YOUTUBE_PENDING:"):
+            # Заглушка для черновика навигатора (YouTube еще не скачан)
             url = post_videos[0].split(":", 1)[1]
             set_link(posts_ws.cell(row, 11), url, "🔗 YouTube (ожидает скачивания)")
-        elif youtube_videos:
-            set_link(posts_ws.cell(row, 11), youtube_videos[0], "Видео из ютуба")
-        elif regular_videos:
-            add_media_link(posts_ws.cell(row, 11), regular_videos)
+        elif len(post_videos) > 1:
+            # === НОВОЕ: Если видео больше одного, показываем "N шт." и ссылку на папку ===
+            common_dir = dirname(post_videos[0])
+            set_link(posts_ws.cell(row, 11), common_dir, f"{len(post_videos)} шт.")
+        elif len(post_videos) == 1:
+            # Одно видео - показываем ссылку на файл
+            video_path = post_videos[0]
+            if "_YouTube видео." in basename(video_path):
+                set_link(posts_ws.cell(row, 11), video_path, "Видео из ютуба")
+            else:
+                set_link(posts_ws.cell(row, 11), video_path, basename(video_path))
 
         paint(posts_ws, row, POSTS_COLUMNS, fill, bold)
 

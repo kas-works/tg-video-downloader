@@ -235,7 +235,7 @@ class SettingsDialog(QDialog):
         base_dir = profile_out_dir(settings, profile)
 
         self.path_hint.setText(
-            f"Посты будут сохраняться в папке\n{base_dir}/<i>{{канал}}</i>"
+            f"Посты будут сохраняться в папке\n{base_dir}/<b><i>{{канал}}</i></b>"
         )
 
     def _on_switch(self):

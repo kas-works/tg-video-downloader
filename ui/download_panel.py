@@ -2,11 +2,12 @@
 from datetime import date, datetime, timedelta
 from os.path import exists, join, normpath
 
-from PySide6.QtCore import Qt, QUrl, Signal, Slot
+from PySide6.QtCore import QDate, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QBoxLayout,
     QComboBox,
+    QDateEdit,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -25,7 +26,6 @@ from core.navigator import view_path
 from core.tz import DEFAULT_TZ
 from core.utils import safe_name
 from ui.checkbox import CheckBox
-from ui.date_field import DateButton
 
 RANGE = "range"  # пункт списка «Период по датам»
 LIMITS = (
@@ -68,7 +68,7 @@ class DownloadPanel(QFrame):
     start_requested = Signal(object)
     stop_requested = Signal()
     folder_changed = Signal(str)
-    folder_reset_requested = Signal()  # <-- ДОБАВЛЕНО
+    folder_reset_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -97,12 +97,7 @@ class DownloadPanel(QFrame):
         self.videos = CheckBox("Видео")
         self.youtube = CheckBox("Видео из YouTube")
 
-        for box in (
-            self.texts,
-            self.photos,
-            self.videos,
-            self.youtube,
-        ):  # <--- ИЗМЕНЕНО: добавлен self.youtube
+        for box in (self.texts, self.photos, self.videos, self.youtube):
             box.setChecked(True)
             box.toggled.connect(self._update_buttons)
             checks.addWidget(box)
@@ -136,23 +131,66 @@ class DownloadPanel(QFrame):
         dates_row.setSpacing(12)
         range_label = QLabel("Период")
         range_label.setFixedWidth(LABEL_WIDTH - 2)
-        self.date_from = DateButton()
-        self.date_to = DateButton()
-        today = date.today()
-        self.date_from.set_value(today - timedelta(days=DEFAULT_PERIOD_DAYS - 1))
-        self.date_to.set_value(today)
-        self.date_from.changed.connect(self._from_changed)
-        self.date_to.changed.connect(self._to_changed)
+
+        # === ИЗМЕНЕНИЕ: QDateEdit с живой синхронизацией календаря при вводе ===
+        self.date_from = QDateEdit()
+        self.date_from.setDisplayFormat("dd.MM.yyyy")
+        self.date_from.setCalendarPopup(True)
+        self.date_from.setMinimumWidth(145)
+        self.date_from.setSizePolicy(
+            QSizePolicy.Policy.MinimumExpanding, QSizePolicy.Policy.Fixed
+        )
+        self.date_from.setMaximumDate(QDate.currentDate())  # <-- ЗАПРЕТ БУДУЩИХ ДАТ
+
+        # Подключаем "живой" ввод: слушаем каждое изменение текста в поле
+        self.date_from.lineEdit().textChanged.connect(
+            lambda text: self._sync_calendar_from_text(self.date_from, text)
+        )
+
+        self.date_to = QDateEdit()
+        self.date_to.setDisplayFormat("dd.MM.yyyy")
+        self.date_to.setCalendarPopup(True)
+        self.date_to.setMinimumWidth(145)
+        self.date_to.setSizePolicy(
+            QSizePolicy.Policy.MinimumExpanding, QSizePolicy.Policy.Fixed
+        )
+        self.date_to.setMaximumDate(QDate.currentDate())  # <-- ЗАПРЕТ БУДУЩИХ ДАТ
+
+        # Подключаем "живой" ввод и для конечной даты
+        self.date_to.lineEdit().textChanged.connect(
+            lambda text: self._sync_calendar_from_text(self.date_to, text)
+        )
+
+        today = QDate.currentDate()
+        self.date_from.setDate(today.addDays(-(DEFAULT_PERIOD_DAYS - 1)))
+        self.date_to.setDate(today)
+
+        self.date_from.dateChanged.connect(self._from_changed)
+        self.date_to.dateChanged.connect(self._to_changed)
 
         from_caption = QLabel("с")
         from_caption.setProperty("role", "muted")
         to_caption = QLabel("по")
         to_caption.setProperty("role", "muted")
+
         dates_row.addWidget(range_label)
         dates_row.addWidget(from_caption)
         dates_row.addWidget(self.date_from)
         dates_row.addWidget(to_caption)
         dates_row.addWidget(self.date_to)
+
+        # === КНОПКА "СЕГОДНЯ" ===
+        self.btn_today = QPushButton("Сегодня")
+        self.btn_today.setProperty("role", "flat")
+        self.btn_today.setMinimumWidth(110)
+        self.btn_today.setSizePolicy(
+            QSizePolicy.Policy.MinimumExpanding, QSizePolicy.Policy.Fixed
+        )
+        self.btn_today.setToolTip("Установить текущую дату")
+        self.btn_today.clicked.connect(self._set_today)
+        dates_row.addWidget(self.btn_today)
+        # ===============================
+
         dates_row.addStretch(1)
         range_layout.addLayout(dates_row)
         self._dates_row = dates_row
@@ -173,20 +211,18 @@ class DownloadPanel(QFrame):
         self.choose = QPushButton("Выбрать…")
         self.choose.clicked.connect(self._choose_folder)
 
-        # --- НОВАЯ КНОПКА СБРОСА ---
         self.reset_folder = QPushButton("Сбросить")
         self.reset_folder.setProperty("role", "flat")
         self.reset_folder.setToolTip("Вернуть папку по умолчанию для этого канала")
         self.reset_folder.clicked.connect(lambda: self.folder_reset_requested.emit())
-        self.reset_folder.hide()  # Скрыта по умолчанию
-        # ---------------------------
+        self.reset_folder.hide()
 
         open_folder = QPushButton("Открыть")
         open_folder.clicked.connect(self._open_folder)
         folder_row.addWidget(folder_label)
         folder_row.addWidget(self.folder, 1)
         folder_row.addWidget(self.choose)
-        folder_row.addWidget(self.reset_folder)  # <-- ДОБАВЛЕНО
+        folder_row.addWidget(self.reset_folder)
         folder_row.addWidget(open_folder)
         layout.addLayout(folder_row)
         self._folder_row = folder_row
@@ -234,7 +270,6 @@ class DownloadPanel(QFrame):
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )
 
-        # Прогресс-бар для YouTube
         yt_bar_row = QHBoxLayout()
         yt_bar_row.setSpacing(12)
         self.yt_label = QLabel("YouTube:")
@@ -255,7 +290,6 @@ class DownloadPanel(QFrame):
         yt_bar_row.addWidget(self.yt_percent)
         layout.addLayout(yt_bar_row)
 
-        # Скрываем YouTube-бар по умолчанию
         self.yt_label.hide()
         self.yt_bar.hide()
         self.yt_percent.hide()
@@ -280,12 +314,11 @@ class DownloadPanel(QFrame):
         footer.addWidget(self.navigator)
         layout.addLayout(footer)
         self._footer = footer
+
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(1000)
-        self.log.setSizePolicy(
-            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
-        )  # <-- ДОБАВИТЬ
+        self.log.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.log.setFixedHeight(170)
         self.log.hide()
         layout.addWidget(self.log)
@@ -302,7 +335,6 @@ class DownloadPanel(QFrame):
         self._out_dir = current_out_dir
         self._timezone = timezone or DEFAULT_TZ
 
-        # Определяем, является ли текущая папка переопределением
         self._is_override = self._global_out_dir != self._out_dir
 
         self._show_folder()
@@ -318,12 +350,9 @@ class DownloadPanel(QFrame):
     def refresh(self):
         for box in (self.texts, self.photos, self.videos):
             box.update()
-        for button in (self.date_from, self.date_to):
-            button.refresh()
+        # QDateEdit не требует ручного refresh, в отличие от кастомного DateButton
 
     def set_compact(self, compact):
-        """Узкая колонка: подписи и кнопки в столбик, поля на всю ширину.
-        Виджеты те же самые, меняется только направление рядов — сигналы и состояние не трогаются."""
         if self._compact == compact:
             return
         self._compact = compact
@@ -388,7 +417,6 @@ class DownloadPanel(QFrame):
         root = self._channel_dir()
         if not exists(join(root, NAV_NAME)):
             return
-        # после скачивания выборки первый раз откроется копия с выделением, потом обычный файл
         path = view_path(root)
         if exists(path):
             QDesktopServices.openUrl(QUrl.fromLocalFile(path))
@@ -404,18 +432,42 @@ class DownloadPanel(QFrame):
         self.range_box.setVisible(self.limit.currentData() == RANGE)
         self._update_range_hint()
 
-    def _from_changed(self, value):
-        if self.date_to.value() < value:  # начало не может быть позже конца
-            self.date_to.set_value(value)
+    def _from_changed(self, qdate):
+        # qdate - это объект QDate
+        if self.date_to.date() < qdate:
+            self.date_to.setDate(qdate)
         self._update_range_hint()
 
-    def _to_changed(self, value):
-        if self.date_from.value() > value:  # конец не может быть раньше начала
-            self.date_from.set_value(value)
+    def _to_changed(self, qdate):
+        if self.date_from.date() > qdate:
+            self.date_from.setDate(qdate)
         self._update_range_hint()
+
+    def _set_today(self):
+        """Устанавливает обе даты на сегодня"""
+        today = QDate.currentDate()
+        self.date_from.setDate(today)
+        self.date_to.setDate(today)
+        self._update_range_hint()
+
+    def _sync_calendar_from_text(self, date_edit: QDateEdit, text: str):
+        """
+        Магия живой синхронизации:
+        Если пользователь вводит дату с клавиатуры, и она становится валидной,
+        мы обновляем виджет. Это автоматически переключает месяц/год в открытом календаре.
+        """
+        # Пытаемся распарсить введенный текст строго по нашему формату
+        parsed_date = QDate.fromString(text, "dd.MM.yyyy")
+
+        # Если дата валидна (например, ввели "15.08.2024") и отличается от текущей
+        if parsed_date.isValid() and date_edit.date() != parsed_date:
+            # Обновляем дату. QDateEdit сам обновит свой внутренний календарь!
+            date_edit.setDate(parsed_date)
 
     def _update_range_hint(self):
-        start, end = self.date_from.value(), self.date_to.value()
+        # Конвертируем QDate в стандартный Python datetime.date для форматирования
+        start = self.date_from.date().toPython()
+        end = self.date_to.date().toPython()
         self.range_hint.set_full_text(
             f"С {start:%d.%m.%Y} 00:00 по {end:%d.%m.%Y} 23:59 включительно · время {self._timezone}"
         )
@@ -428,8 +480,11 @@ class DownloadPanel(QFrame):
 
         limit = self.limit.currentData()
         if limit == RANGE:
+            # Конвертируем QDate в datetime.date для передачи в DateRange
             limit = DateRange(
-                self.date_from.value(), self.date_to.value(), self._timezone
+                self.date_from.date().toPython(),
+                self.date_to.date().toPython(),
+                self._timezone,
             )
 
         self._running = True
@@ -451,7 +506,7 @@ class DownloadPanel(QFrame):
                 texts=self.texts.isChecked(),
                 photos=self.photos.isChecked(),
                 videos=self.videos.isChecked(),
-                download_youtube=self.youtube.isChecked(),  # <-- Это должно быть
+                download_youtube=self.youtube.isChecked(),
                 limit=limit,
                 dry_run=dry_run,
                 timezone=self._timezone,
@@ -486,6 +541,7 @@ class DownloadPanel(QFrame):
             self.choose,
             self.date_from,
             self.date_to,
+            self.btn_today,  # <-- Добавили новую кнопку в список блокируемых
         ):
             widget.setEnabled(not self._running)
 
@@ -512,8 +568,6 @@ class DownloadPanel(QFrame):
 
     @Slot(int, int, str)
     def set_youtube_progress(self, percent: int, total: int, text: str):
-        """Обновляет прогресс-бар YouTube. Показывает его при любом значении."""
-        # ВСЕГДА показываем бар, когда идет загрузка (даже если пришло 0%)
         self.yt_label.show()
         self.yt_bar.show()
         self.yt_percent.show()
@@ -535,7 +589,6 @@ class DownloadPanel(QFrame):
         self._running = False
         self._stopping = False
 
-        # Скрываем YouTube-бар
         self.yt_label.hide()
         self.yt_bar.hide()
         self.yt_percent.hide()

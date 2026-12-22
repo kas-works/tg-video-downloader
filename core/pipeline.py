@@ -3,7 +3,7 @@ from os import makedirs
 from os.path import abspath, exists, isdir, join
 
 from core.common import Cancelled, DateRange
-from core.layout import META_NAME, NAV_NAME, POSTS_DIR, VIDEO_DIR
+from core.layout import META_NAME, NAV_NAME, POSTS_DIR, TEXTS_DIR, VIDEO_DIR
 from core.media import create_shortcuts, link_path, save_media
 from core.meta import load_meta, save_meta
 from core.navigator import build_navigator
@@ -195,15 +195,29 @@ async def download_channel(client, entity, opts, rep, yt_rep=None):
 
                 rep.log(f"  [{idx}/{len(deferred_youtube)}] Скачиваю: {url}")
 
+                # === Определяем, куда класть YouTube видео ===
+                # Если в посте уже есть обычные видео (папка создана), кладем YouTube туда же
+                post_video_dir = join(root, VIDEO_DIR, str(post_id))
+                if isdir(post_video_dir):
+                    yt_output_dir = post_video_dir  # В подпапку с обычными видео
+                else:
+                    yt_output_dir = join(root, VIDEO_DIR)  # В корень 0_видео
+                # =================================================
+
+                # Создаем функцию-обертку, которая добавляет отступ для красоты в UI
+                def yt_log(msg: str):
+                    rep.log(f"    {msg}")
+
                 final_path, navigator_title = await to_thread(
                     download_video,
                     url=url,
-                    output_dir=join(root, VIDEO_DIR),
+                    output_dir=yt_output_dir,  # <-- Используем определенную папку
                     post_id=post_id,
                     progress_callback=None,
-                    timeout_callback=lambda sec: rep.log(f"  ⏳ Ожидание YouTube..."),
+                    timeout_callback=lambda sec: rep.log(f"    ⏳ Ожидание YouTube..."),
                     skip_live=True,
                     check_cancel=rep.check,
+                    log_callback=yt_log,
                 )
 
                 if final_path:
@@ -228,16 +242,47 @@ async def download_channel(client, entity, opts, rep, yt_rep=None):
                     )
                     save_meta(join(root, META_NAME), current_meta)
 
+                    # === СОЗДАЕМ ЯРЛЫКИ В ПАПКЕ ПОСТА ===
                     post_dir = join(root, POSTS_DIR, str(post_id))
                     makedirs(post_dir, exist_ok=True)
+
+                    links_to_create = []
+
+                    # Ярлык на YouTube видео
                     link = link_path(post_dir, final_path)
                     if not exists(link):
-                        create_shortcuts([(abspath(link), abspath(final_path))])
+                        links_to_create.append((abspath(link), abspath(final_path)))
+
+                    # Ярлык на текст поста (если он есть)
+                    text_path = join(root, TEXTS_DIR, f"{post_id}.md")
+                    if exists(text_path):
+                        text_link = link_path(post_dir, text_path)
+                        if not exists(text_link):
+                            links_to_create.append(
+                                (abspath(text_link), abspath(text_path))
+                            )
+
+                    # Создаем все ярлыки одним вызовом и логируем результат
+                    if links_to_create:
+                        error = create_shortcuts(links_to_create)
+                        if error:
+                            rep.log(
+                                f"  ⚠️ Ошибка создания ярлыков для поста {post_id}: {error}"
+                            )
+                        else:
+                            rep.log(
+                                f"  🔗 Пост {post_id}: создано {len(links_to_create)} ярлыков"
+                            )
+                    else:
+                        rep.log(f"  ℹ️ Пост {post_id}: ярлыки уже существуют")
+                    # ====================================
 
                     rep.log(f"  ✅ Успешно: {navigator_title}")
                 else:
-                    # === ИСПРАВЛЕНИЕ: Показываем конкретную причину ошибки ===
                     error_msg = navigator_title or "Неизвестная ошибка"
+                    # Убираем лишний крестик, если он уже есть в сообщении
+                    if error_msg.startswith("❌"):
+                        error_msg = error_msg[1:].strip()
                     rep.log(f"  ❌ {error_msg}")
 
             rep.log(

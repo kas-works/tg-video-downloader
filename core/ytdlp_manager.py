@@ -362,8 +362,9 @@ def download_video(
     post_id: int,
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
     timeout_callback: Optional[Callable[[int], None]] = None,
+    log_callback: Optional[Callable[[str], None]] = None,  # <-- НОВЫЙ ПАРАМЕТР ДЛЯ UI
     skip_live: bool = True,
-    check_cancel: Optional[Callable[[], None]] = None,  # <-- ДОБАВЛЯЕМ СЮДА
+    check_cancel: Optional[Callable[[], None]] = None,
 ) -> tuple[Optional[str], Optional[str]]:
     ytdlp_path = get_ytdlp_path()
     if not ytdlp_path.exists():
@@ -374,46 +375,41 @@ def download_video(
             [str(ytdlp_path), "--version"], capture_output=True, text=True, timeout=10
         )
         if test.returncode != 0:
-            return None, f"yt-dlp.exe не запускается: {test.stderr.strip()}"
-    except Exception as e:
-        return None, f"Не удалось запустить yt-dlp.exe: {e}"
+            return None, "yt-dlp.exe не запускается"
+    except Exception:
+        return None, "Не удалось запустить yt-dlp.exe"
 
-    sys.stderr.write(f"[ytdlp] Проверяю видео: {url}\n")
-    sys.stderr.flush()
+    if log_callback:
+        log_callback("🔍 Проверяю доступность видео...")
 
     is_live, title, check_error = _check_video_info(url)
 
-    # === КРИТИЧЕСКИ ВАЖНОЕ ИСПРАВЛЕНИЕ ===
-    # Если проверка выдала ошибку, МГНОВЕННО прерываем функцию.
-    # Мы не тратим 5 минут на попытку скачать заведомо битую ссылку.
     if check_error:
         if "Private" in check_error or "sign in" in check_error.lower():
-            clean_err = "Видео приватное или требует авторизации"
+            clean_err = "❌ Видео приватное или требует авторизации"
         elif "403" in check_error or "Forbidden" in check_error:
-            clean_err = "Доступ запрещен (видео удалено или заблокировано)"
+            clean_err = "❌ Доступ запрещен (видео удалено или заблокировано)"
         elif "404" in check_error or "Not Found" in check_error:
-            clean_err = "Видео не найдено или удалено"
+            clean_err = "❌ Видео не найдено или удалено"
         elif "Таймаут" in check_error:
-            clean_err = "Таймаут проверки (возможно, это плейлист или пост)"
+            clean_err = "❌ Таймаут проверки (возможно, это плейлист или пост)"
         else:
-            clean_err = f"Недоступно: {check_error[:80]}"
+            clean_err = f"❌ Недоступно: {check_error[:80]}"
 
-        sys.stderr.write(f"[ytdlp] ⏭️ Пропуск: {clean_err}\n")
-        sys.stderr.flush()
-        return None, clean_err  # <-- Возвращаем понятное сообщение
+        if log_callback:
+            log_callback(clean_err)
+        return None, clean_err
 
     if is_live and skip_live:
-        sys.stderr.write("[ytdlp] ⏭️ Пропускаю live-стрим\n")
-        sys.stderr.flush()
+        if log_callback:
+            log_callback("⏭️ Пропускаю live-стрим")
         return None, "Live-стрим пропущен"
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        sys.stderr.write("[ytdlp] Начинаю скачивание...\n")
-        sys.stderr.flush()
+        if log_callback:
+            log_callback("📥 Начинаю скачивание...")
 
         cmd = _build_cmd(url, tmpdir, verbose=False)
-
-        # ПЕРЕДАЕМ check_cancel ВНУТРЬ
         returncode, collector = _run_ytdlp(
             cmd,
             progress_callback,
@@ -422,39 +418,28 @@ def download_video(
             check_cancel=check_cancel,
         )
 
-        # Если код -2, значит это отмена пользователя. Пробрасываем исключение дальше!
         if returncode == -2:
             from core.common import Cancelled
 
             raise Cancelled()
 
         if returncode != 0:
-            error_summary = collector.get_error_summary()
-            if "ERROR" not in error_summary and "error" not in error_summary.lower():
-                cmd_verbose = _build_cmd(url, tmpdir, verbose=True)
-                returncode_v, collector_v = _run_ytdlp(
-                    cmd_verbose, None, None, timeout=60
-                )
-                if returncode_v != 0:
-                    collector = collector_v
-
-        if returncode != 0:
             raw_error = collector.get_error_summary(max_lines=3)
 
             if "Private video" in raw_error or "sign in" in raw_error.lower():
-                clean_error = "Видео приватное или требует авторизации"
+                clean_error = "❌ Видео приватное или требует авторизации"
             elif "403" in raw_error or "Forbidden" in raw_error:
-                clean_error = "Доступ запрещен (видео удалено или заблокировано)"
+                clean_error = "❌ Доступ запрещен (видео удалено или заблокировано)"
             elif "404" in raw_error or "Not Found" in raw_error:
-                clean_error = "Видео не найдено или удалено"
+                clean_error = "❌ Видео не найдено или удалено"
             elif "Превышено время ожидания" in raw_error:
-                clean_error = "Таймаут (YouTube блокирует или режет скорость)"
+                clean_error = "❌ Таймаут (YouTube блокирует или режет скорость)"
             else:
-                clean_error = raw_error[:100]
+                clean_error = f"❌ Ошибка: {raw_error[:100]}"
 
-            sys.stderr.write(f"[ytdlp] ❌ Ошибка: {clean_error}\n")
-            sys.stderr.flush()
-            return None, clean_error  # <-- Возвращаем понятное сообщение
+            if log_callback:
+                log_callback(clean_error)
+            return None, clean_error
 
         downloaded_file = None
         for name in os.listdir(tmpdir):
@@ -466,12 +451,11 @@ def download_video(
                 break
 
         if not downloaded_file:
-            sys.stderr.write(f"[ytdlp] Файл не найден после скачивания\n")
-            sys.stderr.flush()
+            if log_callback:
+                log_callback("❌ Файл не найден после скачивания")
             return None, "Файл не найден после скачивания"
 
         if not title:
-            video_title = "Без названия"
             try:
                 info_result = subprocess.run(
                     [str(ytdlp_path), "--dump-json", "--no-playlist", url],
@@ -482,26 +466,22 @@ def download_video(
                     timeout=15,
                 )
                 if info_result.returncode == 0:
-                    video_title = json.loads(info_result.stdout).get(
-                        "title", "Без названия"
-                    )
+                    title = json.loads(info_result.stdout).get("title", "Без названия")
             except Exception:
-                pass
-        else:
-            video_title = title
+                title = "Без названия"
 
         output_path = Path(output_dir)
         output_path.mkdir(parents=True, exist_ok=True)
 
         from core.media import sanitize_filename
 
-        safe_title = sanitize_filename(video_title)
+        safe_title = sanitize_filename(title)
         final_filename = f"{post_id}_YouTube видео. {safe_title}.mp4"
         final_path = output_path / final_filename
 
         shutil.move(downloaded_file, str(final_path))
-        navigator_title = f"YouTube видео. {video_title}"
 
-        sys.stderr.write(f"[ytdlp] Успешно: {final_filename}\n")
-        sys.stderr.flush()
-        return str(final_path), navigator_title
+        if log_callback:
+            log_callback(f"✅ Успешно: {title}")
+
+        return str(final_path), f"YouTube видео. {title}"
