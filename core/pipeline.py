@@ -111,6 +111,41 @@ async def download_channel(client, entity, opts, rep, yt_rep=None):
 
         if new_count == 0 and channel_exists:
             rep.log("Новых постов нет, скачивание не требуется.")
+
+            # === НОВОЕ: Даже если нет новых постов, сохраняем информацию о выделении ===
+            # Это нужно, чтобы при нажатии "Открыть навигатор" открывался файл с выделением
+            if isinstance(opts.limit, DateRange) and not opts.dry_run:
+                rep.log("🔍 Определяю посты указанного периода для выделения...")
+                try:
+                    from core.meta import load_last_run, save_last_run
+                    from core.navigator import collect, to_row
+
+                    data = await to_thread(collect, root, rep, opts.timezone)
+                    emphasized_ids = []
+
+                    if data:
+                        for post_id in data.post_ids:
+                            date, _, _, _ = to_row(data.entries[post_id], opts.timezone)
+                            if date is not None:
+                                if opts.limit.start <= date.date() <= opts.limit.end:
+                                    emphasized_ids.append(post_id)
+
+                    scope_text = f"период {opts.limit.label()}"
+
+                    # Сохраняем в last_run
+                    last_run = load_last_run(root)
+                    last_run["emphasized_ids"] = emphasized_ids
+                    last_run["scope_text"] = scope_text
+                    save_last_run(root, last_run)
+
+                    rep.log(
+                        f"🎯 В навигаторе будет выделено {len(emphasized_ids)} постов ({scope_text})"
+                    )
+                    rep.log(f"💡 Нажмите «Открыть навигатор», чтобы увидеть их")
+                except Exception as e:
+                    rep.log(f"⚠️ Не удалось подготовить выделение: {e}")
+            # ============================================================================
+
             notify_finished(
                 title,
                 root,
@@ -188,30 +223,25 @@ async def download_channel(client, entity, opts, rep, yt_rep=None):
                     rep.log(
                         f"  ⏭️ [{idx}/{len(deferred_youtube)}] Уже скачано, пропускаю: {post_id}"
                     )
-                    # Добавляем пост в opts.fresh, чтобы он попал в навигатор
                     opts.fresh.add(post_id)
                     continue
-                # ===============================================
 
                 rep.log(f"  [{idx}/{len(deferred_youtube)}] Скачиваю: {url}")
 
                 # === Определяем, куда класть YouTube видео ===
-                # Если в посте уже есть обычные видео (папка создана), кладем YouTube туда же
                 post_video_dir = join(root, VIDEO_DIR, str(post_id))
                 if isdir(post_video_dir):
-                    yt_output_dir = post_video_dir  # В подпапку с обычными видео
+                    yt_output_dir = post_video_dir
                 else:
-                    yt_output_dir = join(root, VIDEO_DIR)  # В корень 0_видео
-                # =================================================
+                    yt_output_dir = join(root, VIDEO_DIR)
 
-                # Создаем функцию-обертку, которая добавляет отступ для красоты в UI
                 def yt_log(msg: str):
                     rep.log(f"    {msg}")
 
                 final_path, navigator_title = await to_thread(
                     download_video,
                     url=url,
-                    output_dir=yt_output_dir,  # <-- Используем определенную папку
+                    output_dir=yt_output_dir,
                     post_id=post_id,
                     progress_callback=None,
                     timeout_callback=lambda sec: rep.log(f"    ⏳ Ожидание YouTube..."),
@@ -248,12 +278,10 @@ async def download_channel(client, entity, opts, rep, yt_rep=None):
 
                     links_to_create = []
 
-                    # Ярлык на YouTube видео
                     link = link_path(post_dir, final_path)
                     if not exists(link):
                         links_to_create.append((abspath(link), abspath(final_path)))
 
-                    # Ярлык на текст поста (если он есть)
                     text_path = join(root, TEXTS_DIR, f"{post_id}.md")
                     if exists(text_path):
                         text_link = link_path(post_dir, text_path)
@@ -262,7 +290,6 @@ async def download_channel(client, entity, opts, rep, yt_rep=None):
                                 (abspath(text_link), abspath(text_path))
                             )
 
-                    # Создаем все ярлыки одним вызовом и логируем результат
                     if links_to_create:
                         error = create_shortcuts(links_to_create)
                         if error:
@@ -275,12 +302,10 @@ async def download_channel(client, entity, opts, rep, yt_rep=None):
                             )
                     else:
                         rep.log(f"  ℹ️ Пост {post_id}: ярлыки уже существуют")
-                    # ====================================
 
                     rep.log(f"  ✅ Успешно: {navigator_title}")
                 else:
                     error_msg = navigator_title or "Неизвестная ошибка"
-                    # Убираем лишний крестик, если он уже есть в сообщении
                     if error_msg.startswith("❌"):
                         error_msg = error_msg[1:].strip()
                     rep.log(f"  ❌ {error_msg}")
@@ -290,8 +315,54 @@ async def download_channel(client, entity, opts, rep, yt_rep=None):
             )
 
         # ----- 5. Этап 5: Финальное обновление Навигатора -----
+        emphasized_count = 0
+        scope_text = ""
+
         if not opts.dry_run:
             rep.log("Этап 5: Финальное обновление навигатора...")
+
+            # Определяем, какие посты выделять
+            emphasized_ids = []
+
+            if isinstance(opts.limit, DateRange):
+                # Для периода: собираем ВСЕ посты этого диапазона
+                from core.navigator import collect, to_row
+
+                data = await to_thread(collect, root, rep, opts.timezone)
+                rep.log(
+                    f"🔍 ОТЛАДКА: собрано постов в навигаторе: {len(data.post_ids) if data else 0}"
+                )
+
+                if data:
+                    for post_id in data.post_ids:
+                        date, _, _, _ = to_row(data.entries[post_id], opts.timezone)
+                        if date is not None:
+                            if opts.limit.start <= date.date() <= opts.limit.end:
+                                emphasized_ids.append(post_id)
+                scope_text = f"период {opts.limit.label()}"
+                rep.log(f"🔍 ОТЛАДКА: найдено постов в периоде: {len(emphasized_ids)}")
+            else:
+                # Для "последних N постов": только те, что реально скачались
+                emphasized_ids = list(opts.fresh) if opts.fresh else []
+                scope_text = (
+                    f"последние {len(emphasized_ids)} постов" if emphasized_ids else ""
+                )
+
+            # Сохраняем информацию о выделении в last_run
+            from core.meta import load_last_run, save_last_run
+
+            last_run = load_last_run(root)
+            last_run["emphasized_ids"] = emphasized_ids
+            last_run["scope_text"] = scope_text
+            save_last_run(root, last_run)
+
+            # === ОТЛАДКА: проверяем сохранение ===
+            rep.log(
+                f"🔍 ОТЛАДКА: сохранено emphasized_ids={len(emphasized_ids)} постов"
+            )
+            rep.log(f"🔍 ОТЛАДКА: scope_text='{scope_text}'")
+            # =====================================
+
             try:
                 selected = (
                     opts.touched
@@ -310,11 +381,19 @@ async def download_channel(client, entity, opts, rep, yt_rep=None):
                     else None,
                     deferred_youtube=None,
                 )
+                rep.log("✅ Навигатор обновлен.")
+
+                # Логируем информацию о выделении
+                emphasized_count = len(emphasized_ids)
+                if emphasized_count > 0:
+                    rep.log(
+                        f"🎯 В навигаторе выделено {emphasized_count} постов ({scope_text})"
+                    )
+                    rep.log(f"💡 Нажмите «Открыть навигатор», чтобы увидеть их")
             except PermissionError:
                 rep.log(
                     "⚠️ Навигатор открыт в Excel! Данные сохранены в память. Перезапустите просмотр после закрытия Excel."
                 )
-
         # ----- 6. Финальное уведомление -----
         downloaded = len(getattr(opts, "fresh", set()))
         notify_finished(
@@ -323,6 +402,8 @@ async def download_channel(client, entity, opts, rep, yt_rep=None):
             entity.id,
             downloaded=downloaded,
             navigator_path=join(root, NAV_NAME),
+            emphasized_count=emphasized_count,
+            scope_text=scope_text,
         )
         rep.log("Готово.")
         return result
@@ -334,10 +415,7 @@ async def download_channel(client, entity, opts, rep, yt_rep=None):
         if opts.fresh or opts.touched:
             rep.log("📊 Обновляю навигатор с уже скачанными постами...")
             try:
-                # Выделяем только те посты, которые реально успели скачаться
                 selected = opts.fresh if opts.fresh else opts.touched
-
-                # Безопасно определяем date_range
                 date_range = opts.limit if isinstance(opts.limit, DateRange) else None
 
                 await to_thread(
@@ -346,8 +424,8 @@ async def download_channel(client, entity, opts, rep, yt_rep=None):
                     rep,
                     opts.timezone,
                     selected,
-                    date_range=date_range,  # <-- Передаем переменную, а не выражение
-                    deferred_youtube=None,  # Не показываем заглушки для YouTube
+                    date_range=date_range,
+                    deferred_youtube=None,
                 )
                 rep.log("✅ Навигатор обновлен с уже скачанными постами.")
             except PermissionError:

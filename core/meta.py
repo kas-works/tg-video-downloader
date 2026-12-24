@@ -30,6 +30,49 @@ def load_last_run(root):
     return load_meta(join(root, LAST_RUN_NAME))
 
 
-def save_last_run(root, last):
-    """Сохраняет состояние последнего запуска атомарно."""
-    save_meta(join(root, LAST_RUN_NAME), last)
+def save_last_run(root, data):
+    """Сохраняет информацию о последнем запуске (атомарно, с обработкой блокировок)."""
+    import json
+    import time
+    from pathlib import Path
+
+    path = Path(root) / "0_last_run.json"
+    tmp = path.with_suffix(".json.tmp")
+
+    # Записываем во временный файл
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+    # Пытаемся переименовать с повторными попытками
+    max_attempts = 5
+    for attempt in range(max_attempts):
+        try:
+            tmp.replace(path)  # Атомарная замена
+            return
+        except PermissionError:
+            if attempt < max_attempts - 1:
+                time.sleep(0.5)  # Ждём полсекунды и пробуем снова
+                continue
+            else:
+                # Если не удалось после 5 попыток — используем обычную запись
+                try:
+                    with open(path, "w", encoding="utf-8") as f:
+                        json.dump(data, f, ensure_ascii=False, indent=2)
+                except Exception as e:
+                    print(f"⚠️ Не удалось сохранить last_run: {e}")
+                finally:
+                    # Удаляем временный файл, если он остался
+                    if tmp.exists():
+                        try:
+                            tmp.unlink()
+                        except Exception:
+                            pass
+                return
+        except Exception as e:
+            print(f"⚠️ Ошибка при сохранении last_run: {e}")
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except Exception:
+                    pass
+            return

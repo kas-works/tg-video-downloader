@@ -299,7 +299,7 @@ async def download_file(msg, target, rep, on_percent):
     """Качает в .part и переименовывает после завершения. True при успехе."""
     from asyncio import TimeoutError as AsyncioTimeoutError
 
-    from telethon.errors import FloodWaitError
+    from telethon.errors import FileReferenceExpiredError, FloodWaitError
 
     makedirs(dirname(target), exist_ok=True)
     tmp = f"{target}.part"
@@ -320,13 +320,19 @@ async def download_file(msg, target, rep, on_percent):
             if exists(tmp):
                 remove(tmp)
             raise
+        except FileReferenceExpiredError:
+            # === НОВОЕ: Специальная обработка протухших ссылок ===
+            rep.log(f"⚠️ Ссылка на файл устарела (после сна/переподключения)")
+            if exists(tmp):
+                remove(tmp)
+            # Пробрасываем специальное исключение, чтобы save_media переполучил сообщение
+            raise
         except FloodWaitError as error:
             rep.log(f"⏳ Telegram просит подождать {error.seconds} с, жду...")
             await wait_seconds(error.seconds, rep)
             last_error = f"FloodWait: {error.seconds}с"
         except (TimeoutError, AsyncioTimeoutError) as error:
-            # === НОВОЕ: Обрабатываем таймауты отдельно ===
-            wait_time = 2**attempt  # Экспоненциальная задержка: 1, 2, 4, 8, 16, 32 сек
+            wait_time = 2**attempt
             rep.log(
                 f"⏳ Таймаут Telegram (попытка {attempt + 1}/{MAX_RETRIES}), жду {wait_time}с..."
             )
@@ -334,6 +340,15 @@ async def download_file(msg, target, rep, on_percent):
             last_error = "TimeoutError"
         except Exception as error:
             last_error = str(error)
+            if (
+                "file reference" in str(error).lower()
+                and "expired" in str(error).lower()
+            ):
+                # Дополнительная защита: ловим ошибку даже если она пришла как обычное Exception
+                rep.log(f"⚠️ Ссылка на файл устарела (после сна/переподключения)")
+                if exists(tmp):
+                    remove(tmp)
+                raise
             if attempt < MAX_RETRIES - 1:
                 wait_time = 2**attempt
                 rep.log(
@@ -626,18 +641,75 @@ async def save_media(client, entity, opts, rep, yt_rep=None):
                     continue
 
                 label = f"пост {post_id}: {relpath(path, root)}"
-                ok = await download_file(
-                    msg,
-                    path,
-                    rep,
-                    lambda percent, label=label: report(f"{label} {percent}%"),
-                )
-                if ok:
-                    stats["files"] += 1
-                    stats["bytes"] += size
-                    opts.fresh.add(post_id)
-                else:
-                    stats["failed"] += 1
+
+                # === Обработка протухших file references ===
+                max_refresh_attempts = 3
+                download_success = False
+
+                for refresh_attempt in range(max_refresh_attempts):
+                    try:
+                        ok = await download_file(
+                            msg,
+                            path,
+                            rep,
+                            lambda percent, label=label: report(f"{label} {percent}%"),
+                        )
+                        if ok:
+                            stats["files"] += 1
+                            stats["bytes"] += size
+                            opts.fresh.add(post_id)
+                            download_success = True
+                        else:
+                            stats["failed"] += 1
+                        break  # Успешно скачали или произошла другая ошибка — выходим
+                    except Exception as error:
+                        error_str = str(error).lower()
+                        if "file reference" in error_str and "expired" in error_str:
+                            # Ссылка протухла — переполучаем свежую версию сообщения
+                            if refresh_attempt < max_refresh_attempts - 1:
+                                rep.log(
+                                    f"🔄 Обновляю ссылку на файл (попытка {refresh_attempt + 1}/{max_refresh_attempts})..."
+                                )
+                                try:
+                                    fresh_msg = await client.get_messages(
+                                        entity, ids=msg.id
+                                    )
+                                    if fresh_msg and not isinstance(fresh_msg, list):
+                                        if fresh_msg.media:
+                                            msg = fresh_msg
+                                            rep.log(
+                                                f"✅ Ссылка обновлена, повторяю скачивание..."
+                                            )
+                                            continue  # Повторяем попытку с новым msg
+                                        else:
+                                            rep.log(f"⚠️ В свежем сообщении нет медиа")
+                                            stats["failed"] += 1  # ← ИСПРАВЛЕНО
+                                            break
+                                    else:
+                                        rep.log(f"⚠️ Не удалось переполучить сообщение")
+                                        stats["failed"] += 1  # ← ИСПРАВЛЕНО
+                                        break
+                                except Exception as refresh_error:
+                                    rep.log(
+                                        f"⚠️ Ошибка при обновлении ссылки: {refresh_error}"
+                                    )
+                                    stats["failed"] += 1  # ← ИСПРАВЛЕНО
+                                    break
+                            else:
+                                rep.log(
+                                    f"❌ Не удалось скачать {relpath(path, root)}: ссылка устарела после {max_refresh_attempts} попыток обновления"
+                                )
+                                stats["failed"] += 1
+                                break
+                        else:
+                            # Другая ошибка — не пытаемся обновлять ссылку
+                            stats["failed"] += 1
+                            break
+
+                # Если цикл завершился без break (все попытки исчерпаны), считаем как ошибку
+                if not download_success and refresh_attempt == max_refresh_attempts - 1:
+                    # Проверяем, не была ли уже увеличена статистика
+                    pass  # Статистика уже увеличена в except блоках
 
             # === СОЗДАЕМ ЯРЛЫКИ ДЛЯ ВСЕХ ТИПОВ МЕДИА ===
             if not opts.dry_run:

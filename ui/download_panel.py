@@ -1,6 +1,6 @@
 # ui/download_panel.py
 from datetime import date, datetime, timedelta
-from os.path import exists, join, normpath
+from os.path import basename, exists, join, normpath
 
 from PySide6.QtCore import QDate, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
@@ -414,12 +414,35 @@ class DownloadPanel(QFrame):
         QDesktopServices.openUrl(QUrl.fromLocalFile(target))
 
     def _open_navigator(self):
+        """Открывает навигатор с выделением постов из последнего запуска."""
         root = self._channel_dir()
         if not exists(join(root, NAV_NAME)):
+            self.status.set_full_text(
+                "Навигатор еще не создан. Сначала скачайте канал."
+            )
             return
-        path = view_path(root)
+
+        # Создаем временный preview-файл с выделением
+        from core.common import Reporter
+        from core.navigator import open_navigator_with_emphasis
+
+        # Создаем временный reporter для логирования в UI
+        temp_rep = Reporter(on_log=lambda msg: self.add_log(msg))
+
+        self.add_log("📂 Открываю навигатор с выделением...")
+
+        path = open_navigator_with_emphasis(root, temp_rep, self._timezone)
+
+        # Если не удалось создать preview, открываем обычный навигатор
+        if not path:
+            path = join(root, NAV_NAME)
+            self.add_log("ℹ️ Открываю обычный навигатор (без выделения)")
+
         if exists(path):
+            self.add_log(f"📄 Файл: {basename(path)}")
             QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+        else:
+            self.status.set_full_text("Не удалось открыть навигатор.")
 
     def _toggle_log(self):
         show = not self.log.isVisible()

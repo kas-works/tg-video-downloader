@@ -570,3 +570,52 @@ def build_navigator(
 
     save_last_run(root, last)
     return len(data.post_ids), total_files
+
+
+def open_navigator_with_emphasis(root, rep, tz_name):
+    """Создает временный preview-файл с выделением постов."""
+    from os.path import basename
+
+    rep.log("🔍 ОТЛАДКА: вызвана open_navigator_with_emphasis")
+
+    last = load_last_run(root)
+    emphasized_ids = last.get("emphasized_ids", [])
+    scope_text = last.get("scope_text", "")
+
+    rep.log(f"🔍 ОТЛАДКА: last_run содержит {len(emphasized_ids)} постов для выделения")
+    rep.log(f"🔍 ОТЛАДКА: scope_text='{scope_text}'")
+
+    if not emphasized_ids:
+        rep.log("ℹ️ Нет постов для выделения — открываю обычный навигатор")
+        return None
+
+    data = collect(root, rep, tz_name)
+    if data is None:
+        rep.log("⚠️ Не удалось собрать данные для навигатора")
+        return None
+
+    rep.log(f"🔍 ОТЛАДКА: создаю preview с {len(emphasized_ids)} выделенными постами")
+
+    # Создаем preview с выделением
+    preview_wb, _ = render(root, data, tz_name, set(emphasized_ids))
+
+    # Добавляем легенду
+    add_legend(
+        preview_wb, {"scope": scope_text, "selected": emphasized_ids, "already": []}
+    )
+
+    # Сохраняем с датой/временем в имени
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    preview_path = str(preview_dir(root) / f"0_navigator_{timestamp}.xlsx")
+
+    try:
+        save_protected(preview_wb, preview_path)
+        rep.log(f"✅ Создан временный навигатор: {basename(preview_path)}")
+        rep.log(f"   📍 Путь: {preview_path}")
+        return preview_path
+    except Exception as e:
+        rep.log(f"⚠️ Не удалось создать preview: {e}")
+        import traceback
+
+        rep.log(f"🔍 ОТЛАДКА: {traceback.format_exc()}")
+        return None

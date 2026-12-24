@@ -17,17 +17,23 @@ def _open_path(path: str) -> None:
 
 
 def _resolve_navigator(folder: str, stable_nav: str | None) -> str | None:
-    """Путь к навигатору в момент клика (а не в момент показа уведомления).
-    view_path отдаст временную копию с выделением, если она ещё не использована,
-    иначе — обычный 0_navigator.xlsx."""
+    """Путь к навигатору с выделением при клике на уведомление."""
     try:
-        from core.navigator import view_path  # локальный импорт: без циклов при старте
+        from core.common import Reporter
+        from core.navigator import open_navigator_with_emphasis
+        from core.tz import DEFAULT_TZ
 
-        path = view_path(folder)
+        # Создаем временный reporter (логи никуда не идут)
+        temp_rep = Reporter(on_log=lambda msg: None)
+
+        # Создаем preview с выделением
+        path = open_navigator_with_emphasis(folder, temp_rep, DEFAULT_TZ)
         if path and Path(path).exists():
             return path
     except Exception:
         pass
+
+    # Если не удалось создать preview, возвращаем обычный навигатор
     return stable_nav if stable_nav and Path(stable_nav).exists() else None
 
 
@@ -61,6 +67,8 @@ def notify_finished(
     channel_id: int | str,
     downloaded: int = 0,
     navigator_path: str | Path | None = None,
+    emphasized_count: int = 0,
+    scope_text: str = "",
 ) -> None:
     """Финальное уведомление с кнопками.
     Кнопка «Открыть навигатор» одноразовая: после нажатия уведомление
@@ -69,12 +77,19 @@ def notify_finished(
     stable_nav = str(Path(navigator_path).resolve()) if navigator_path else None
     avatar = channel_avatar_file(channel_id)
 
+    # Формируем текст уведомления
     if downloaded == 0:
         title = f"Папка канала «{channel_title}» уже сохранена"
-        message = "Скачано: 0 постов"
+        if emphasized_count > 0 and scope_text:
+            message = f"Скачано: 0 новых постов\nВ навигаторе выделено {emphasized_count} постов ({scope_text})"
+        else:
+            message = "Скачано: 0 постов"
     else:
         title = f"Папка канала «{channel_title}» обновлена"
-        message = f"Скачано {downloaded} новых постов"
+        if emphasized_count > 0 and scope_text:
+            message = f"Скачано {downloaded} новых постов\nВ навигаторе выделено {emphasized_count} постов ({scope_text})"
+        else:
+            message = f"Скачано {downloaded} новых постов"
 
     def _buttons(with_navigator: bool):
         buttons = [
