@@ -3,7 +3,7 @@ from os import makedirs
 from os.path import abspath, exists, isdir, join
 
 from core.common import Cancelled, DateRange
-from core.layout import META_NAME, NAV_NAME, POSTS_DIR, TEXTS_DIR, VIDEO_DIR
+from core.layout import META_NAME, NAV_NAME, PHOTO_DIR, POSTS_DIR, TEXTS_DIR, VIDEO_DIR
 from core.media import create_shortcuts, link_path, save_media
 from core.meta import load_meta, save_meta
 from core.navigator import build_navigator
@@ -100,8 +100,38 @@ async def download_channel(client, entity, opts, rep, yt_rep=None):
                 rep.check()
                 post = next((m for m in group if getattr(m, "text", None)), None)
                 post_id = post.id if post else group[0].id
-                if not isdir(join(root, POSTS_DIR, str(post_id))):
+
+                # === УЛУЧШЕННАЯ ПРОВЕРКА ===
+                # Проверяем не только папку поста, но и наличие медиафайлов
+                post_dir = join(root, POSTS_DIR, str(post_id))
+                photos_dir = join(root, PHOTO_DIR, str(post_id))
+                videos_dir = join(root, VIDEO_DIR, str(post_id))
+
+                # Считаем, что пост скачан, если:
+                # 1. Есть папка поста И
+                # 2. Есть хотя бы один медиафайл (фото или видео) ИЛИ есть текст
+                post_exists = isdir(post_dir)
+                has_media = (
+                    isdir(photos_dir)
+                    and any(
+                        f.endswith((".jpg", ".jpeg", ".png", ".webp"))
+                        for f in listdir(photos_dir)
+                        if isfile(join(photos_dir, f))
+                    )
+                ) or (
+                    isdir(videos_dir)
+                    and any(
+                        f.endswith((".mp4", ".mkv", ".webm", ".mov"))
+                        for f in listdir(videos_dir)
+                        if isfile(join(videos_dir, f))
+                    )
+                )
+                has_text = exists(join(root, TEXTS_DIR, f"{post_id}.md"))
+
+                # Если папки поста нет ИЛИ нет ни медиа, ни текста — считаем пост новым
+                if not post_exists or (not has_media and not has_text):
                     new_ids.append(post_id)
+                # =================================
         except Exception as error:
             rep.log(f"Не удалось выполнить предварительную проверку: {error}")
             new_ids = None
@@ -113,7 +143,6 @@ async def download_channel(client, entity, opts, rep, yt_rep=None):
             rep.log("Новых постов нет, скачивание не требуется.")
 
             # === НОВОЕ: Даже если нет новых постов, сохраняем информацию о выделении ===
-            # Это нужно, чтобы при нажатии "Открыть навигатор" открывался файл с выделением
             if isinstance(opts.limit, DateRange) and not opts.dry_run:
                 rep.log("🔍 Определяю посты указанного периода для выделения...")
                 try:
@@ -132,7 +161,6 @@ async def download_channel(client, entity, opts, rep, yt_rep=None):
 
                     scope_text = f"период {opts.limit.label()}"
 
-                    # Сохраняем в last_run
                     last_run = load_last_run(root)
                     last_run["emphasized_ids"] = emphasized_ids
                     last_run["scope_text"] = scope_text
@@ -144,7 +172,13 @@ async def download_channel(client, entity, opts, rep, yt_rep=None):
                     rep.log(f"💡 Нажмите «Открыть навигатор», чтобы увидеть их")
                 except Exception as e:
                     rep.log(f"⚠️ Не удалось подготовить выделение: {e}")
-            # ============================================================================
+
+            # === НОВОЕ: Проверяем и восстанавливаем ярлыки для существующих постов ===
+            if not opts.dry_run:
+                from core.media import restore_shortcuts
+
+                await restore_shortcuts(root, rep, opts)
+            # ========================================================================
 
             notify_finished(
                 title,

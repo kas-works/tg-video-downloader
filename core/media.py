@@ -5,9 +5,9 @@ import shutil
 import tempfile
 from asyncio import sleep, to_thread
 from json import dump
-from os import makedirs, remove, symlink
+from os import listdir, makedirs, remove, symlink
 from os import replace as replace_file
-from os.path import abspath, basename, dirname, exists, join, relpath
+from os.path import abspath, basename, dirname, exists, isdir, isfile, join, relpath
 from pathlib import Path
 from subprocess import CalledProcessError
 from subprocess import run as run_process
@@ -321,12 +321,11 @@ async def download_file(msg, target, rep, on_percent):
                 remove(tmp)
             raise
         except FileReferenceExpiredError:
-            # === НОВОЕ: Специальная обработка протухших ссылок ===
-            rep.log(f"⚠️ Ссылка на файл устарела (после сна/переподключения)")
+            # Просто логируем и пробрасываем ошибку выше, чтобы save_media её обработала
+            rep.log(f"⚠️ Ссылка на файл устарела (ожидаем обновления в save_media)")
             if exists(tmp):
                 remove(tmp)
-            # Пробрасываем специальное исключение, чтобы save_media переполучил сообщение
-            raise
+            raise  # Пробрасываем исключение
         except FloodWaitError as error:
             rep.log(f"⏳ Telegram просит подождать {error.seconds} с, жду...")
             await wait_seconds(error.seconds, rep)
@@ -340,15 +339,6 @@ async def download_file(msg, target, rep, on_percent):
             last_error = "TimeoutError"
         except Exception as error:
             last_error = str(error)
-            if (
-                "file reference" in str(error).lower()
-                and "expired" in str(error).lower()
-            ):
-                # Дополнительная защита: ловим ошибку даже если она пришла как обычное Exception
-                rep.log(f"⚠️ Ссылка на файл устарела (после сна/переподключения)")
-                if exists(tmp):
-                    remove(tmp)
-                raise
             if attempt < MAX_RETRIES - 1:
                 wait_time = 2**attempt
                 rep.log(
@@ -642,7 +632,7 @@ async def save_media(client, entity, opts, rep, yt_rep=None):
 
                 label = f"пост {post_id}: {relpath(path, root)}"
 
-                # === Обработка протухших file references ===
+                # === Обработка протухших file references (ЦИКЛ ЗДЕСЬ) ===
                 max_refresh_attempts = 3
                 download_success = False
 
@@ -683,17 +673,17 @@ async def save_media(client, entity, opts, rep, yt_rep=None):
                                             continue  # Повторяем попытку с новым msg
                                         else:
                                             rep.log(f"⚠️ В свежем сообщении нет медиа")
-                                            stats["failed"] += 1  # ← ИСПРАВЛЕНО
+                                            stats["failed"] += 1
                                             break
                                     else:
                                         rep.log(f"⚠️ Не удалось переполучить сообщение")
-                                        stats["failed"] += 1  # ← ИСПРАВЛЕНО
+                                        stats["failed"] += 1
                                         break
                                 except Exception as refresh_error:
                                     rep.log(
                                         f"⚠️ Ошибка при обновлении ссылки: {refresh_error}"
                                     )
-                                    stats["failed"] += 1  # ← ИСПРАВЛЕНО
+                                    stats["failed"] += 1
                                     break
                             else:
                                 rep.log(
@@ -703,18 +693,21 @@ async def save_media(client, entity, opts, rep, yt_rep=None):
                                 break
                         else:
                             # Другая ошибка — не пытаемся обновлять ссылку
+                            rep.log(f"❌ Ошибка скачивания поста {post_id}: {error}")
                             stats["failed"] += 1
                             break
 
-                # Если цикл завершился без break (все попытки исчерпаны), считаем как ошибку
-                if not download_success and refresh_attempt == max_refresh_attempts - 1:
-                    # Проверяем, не была ли уже увеличена статистика
-                    pass  # Статистика уже увеличена в except блоках
+                    # Если цикл завершился без break (все попытки исчерпаны), статистика уже увеличена в except блоках
 
             # === СОЗДАЕМ ЯРЛЫКИ ДЛЯ ВСЕХ ТИПОВ МЕДИА ===
             if not opts.dry_run:
                 post_dir = join(root, POSTS_DIR, str(post_id))
                 makedirs(post_dir, exist_ok=True)
+
+                # === ОТЛАДКА: проверяем условия ===
+                rep.log(
+                    f"  🔍 ОТЛАДКА: пост {post_id}, targets={len(targets)}, opts.photos={opts.photos}, opts.videos={opts.videos}"
+                )
 
                 # Собираем все файлы, которые нужно добавить в ярлыки
                 linked = []
@@ -723,10 +716,16 @@ async def save_media(client, entity, opts, rep, yt_rep=None):
                 text_path = join(root, TEXTS_DIR, f"{post_id}.md")
                 if exists(text_path):
                     linked.append(text_path)
+                    rep.log(f"  🔍 ОТЛАДКА: найден текст {basename(text_path)}")
 
                 # 2. Фото и видео из Telegram (если есть)
                 if targets:
-                    linked.extend([path for _, path in targets if exists(path)])
+                    existing_files = [path for _, path in targets if exists(path)]
+                    linked.extend(existing_files)
+                    rep.log(f"  🔍 ОТЛАДКА: найдено медиафайлов: {len(existing_files)}")
+
+                # === ОТЛАДКА: показываем, что собрано ===
+                rep.log(f"  🔍 ОТЛАДКА: всего файлов для ярлыков: {len(linked)}")
 
                 # Создаем ярлыки для всех найденных файлов
                 if linked:
@@ -734,6 +733,13 @@ async def save_media(client, entity, opts, rep, yt_rep=None):
                         link = link_path(post_dir, path)
                         if not exists(link):
                             pending_links.append((abspath(link), abspath(path)))
+                            rep.log(
+                                f"  🔍 ОТЛАДКА: добавлен ярлык {basename(link)} → {basename(path)}"
+                            )
+                        else:
+                            rep.log(
+                                f"  🔍 ОТЛАДКА: ярлык уже существует {basename(link)}"
+                            )
 
                     rep.log(
                         f"  📁 Пост {post_id}: подготовлено {len(linked)} ярлыков (текст + медиа)"
@@ -973,3 +979,89 @@ def _verify_video_file(filepath: str) -> bool:
         return False
     except Exception:
         return False
+
+
+async def restore_shortcuts(root, rep, opts):
+    """
+    Проходит по всем существующим постам и создаёт недостающие ярлыки.
+    Используется, когда новых постов нет, но ярлыки могли потеряться.
+    """
+    posts_dir = join(root, POSTS_DIR)
+    if not isdir(posts_dir):
+        return
+
+    pending_links = []
+    restored_count = 0
+
+    # Проходим по всем папкам постов
+    for post_id_str in listdir(posts_dir):
+        post_dir = join(posts_dir, post_id_str)
+        if not isdir(post_dir):
+            continue
+
+        try:
+            post_id = int(post_id_str)
+        except ValueError:
+            continue
+
+        # Собираем файлы, которые должны быть в ярлыках
+        linked = []
+
+        # 1. Текст поста
+        text_path = join(root, TEXTS_DIR, f"{post_id}.md")
+        if exists(text_path):
+            linked.append(text_path)
+
+        # 2. Фото (если есть подпапка с фото)
+        photos_dir = join(root, PHOTO_DIR, str(post_id))
+        if isdir(photos_dir):
+            for filename in listdir(photos_dir):
+                filepath = join(photos_dir, filename)
+                if isfile(filepath):
+                    linked.append(filepath)
+        else:
+            # Возможно, фото лежит прямо в 0_фото/ (старый формат)
+            for ext in (".jpg", ".jpeg", ".png", ".webp"):
+                photo_path = join(root, PHOTO_DIR, f"{post_id}{ext}")
+                if exists(photo_path):
+                    linked.append(photo_path)
+
+        # 3. Видео (если есть подпапка с видео)
+        videos_dir = join(root, VIDEO_DIR, str(post_id))
+        if isdir(videos_dir):
+            for filename in listdir(videos_dir):
+                filepath = join(videos_dir, filename)
+                if isfile(filepath):
+                    linked.append(filepath)
+        else:
+            # Возможно, видео лежит прямо в 0_видео/ (одиночное видео)
+            for ext in (".mp4", ".mkv", ".webm", ".mov"):
+                video_path = join(root, VIDEO_DIR, f"{post_id}{ext}")
+                if exists(video_path):
+                    linked.append(video_path)
+            # И YouTube видео для этого поста
+            for filename in (
+                listdir(join(root, VIDEO_DIR)) if isdir(join(root, VIDEO_DIR)) else []
+            ):
+                if filename.startswith(
+                    f"{post_id}_YouTube видео."
+                ) and filename.endswith(".mp4"):
+                    linked.append(join(root, VIDEO_DIR, filename))
+
+        # Проверяем, какие ярлыки нужно создать
+        if linked:
+            for path in linked:
+                link = link_path(post_dir, path)
+                if not exists(link):
+                    pending_links.append((abspath(link), abspath(path)))
+                    restored_count += 1
+
+    if pending_links:
+        rep.log(f"🔗 Восстанавливаю недостающие ярлыки: {restored_count}...")
+        error = await to_thread(create_shortcuts, pending_links)
+        if error:
+            rep.log(f"⚠️ Ошибка восстановления ярлыков: {error}")
+        else:
+            rep.log(f"✅ Восстановлено {restored_count} ярлыков")
+    else:
+        rep.log(f"ℹ️ Все ярлыки уже на месте")
